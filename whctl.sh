@@ -14,6 +14,7 @@ ALGOKIT_HOME="${WHCTL_ALGOKIT_HOME:-${ALGOKIT_LOCALNET_CONFIG_DIR:-${XDG_CONFIG_
 CPUS="${WHCTL_CPUS:-8}"
 MEMORY="${WHCTL_MEMORY:-8192}"
 DISK="${WHCTL_DISK:-50g}"
+SHARED_NETWORK="${WHCTL_SHARED_NETWORK-$PROFILE}"
 
 say() { printf '%s\n' "$*"; }
 info() { printf '[INFO] %s\n' "$*"; }
@@ -28,6 +29,8 @@ init_state() { mkdir -p -m 700 -- "$STATE" && chmod 700 -- "$STATE"; }
 validate_env() {
   valid_name "$PROFILE" && valid_name "$NAMESPACE" || { usage 'Invalid Minikube profile/namespace'; return 2; }
   valid_path "$REPO" && valid_path "$STATE" && valid_path "$ALGOKIT_HOME" || { usage 'Paths must not contain tabs/newlines'; return 2; }
+  [[ -z "$SHARED_NETWORK" ]] || { valid_name "$SHARED_NETWORK" && [[ "$SHARED_NETWORK" != bridge && "$SHARED_NETWORK" != host && "$SHARED_NETWORK" != none ]]; } ||
+    { usage 'WHCTL_SHARED_NETWORK must name a user-defined Docker bridge using a lowercase DNS-safe name'; return 2; }
   return 0
 }
 
@@ -387,6 +390,7 @@ if not ports or any(p.get("published") or p.get("host_ip")!="127.0.0.1" for p in
     *) fail "'$name' state is '$state'; refusing unsafe reconciliation"; return 3;;
   esac
   info "AlgoKit '$name' startup requested. Run 'whctl chain wait $name' to wait for RPCs."
+  share_prepared_chain
 }
 chain_stop_one() {
   local name="$1" state
@@ -403,7 +407,9 @@ chain_restart_one() {
   prepare_chain "$name" && check_unique_project && check_identity || return 1
   state=$(chain_state) || return 1
   [[ "$state" == running ]] || { fail "'$name' is $state; use chain start instead"; return 3; }
-  compose restart && info "Restarted '$name' and preserved its containers. Run 'whctl ports' to check the current endpoints."
+  compose restart || return 1
+  info "Restarted '$name' and preserved its containers. Run 'whctl ports' to check the current endpoints."
+  share_prepared_chain
 }
 with_chain_lock() {
   init_state && need flock || return 1
@@ -421,6 +427,160 @@ chain_each() {
     (( count )) || warn 'No AlgoKit LocalNet configurations found.'
     (( bad == 0 ))
   else with_chain_lock "chain_${action}_one" "$selector"; fi
+}
+
+# --- RPC access from other Docker containers ---
+select_shared_network() {
+  local required="${1:-0}" details owner actual
+  if ! details=$(docker inspect --type container --format \
+    '{{println (index .Config.Labels "name.minikube.sigs.k8s.io")}}{{range $name, $net := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+    "$PROFILE" 2>/dev/null); then
+    if (( required )); then fail "Shared networking requires the Docker-backed Minikube container '$PROFILE'"; return 1; fi
+    return 0
+  fi
+  owner="${details%%$'\n'*}"
+  actual="${details#*$'\n'}"
+  [[ "$owner" == "$PROFILE" && "$actual" != "$details" && "$actual" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] ||
+    { fail "Expected '$PROFILE' to be a Minikube container with exactly one Docker network"; return 1; }
+  # Minikube depends on its node having a single Docker network.
+  if [[ "$SHARED_NETWORK" != "$actual" ]]; then
+    warn "Using existing Minikube Docker network '$actual' for profile '$PROFILE'"
+    SHARED_NETWORK="$actual"
+  fi
+}
+ensure_shared_network() {
+  local driver
+  if ! driver=$(docker network inspect --format '{{.Driver}}' "$SHARED_NETWORK" 2>/dev/null); then
+    docker network create --driver bridge "$SHARED_NETWORK" >/dev/null ||
+      docker network inspect "$SHARED_NETWORK" >/dev/null || return 1
+    driver=$(docker network inspect --format '{{.Driver}}' "$SHARED_NETWORK") || return 1
+  fi
+  [[ "$driver" == bridge ]] || fail "Docker network '$SHARED_NETWORK' must use the bridge driver"
+}
+free_minikube_ip() {
+  docker network inspect "$SHARED_NETWORK" | python3 -c '
+import ipaddress
+import json
+import sys
+
+network = json.load(sys.stdin)[0]
+used = {c["IPv4Address"].split("/")[0] for c in (network.get("Containers") or {}).values()}
+for config in network["IPAM"]["Config"]:
+    subnet = ipaddress.ip_network(config["Subnet"])
+    if subnet.version != 4 or not subnet.is_private:
+        continue
+    reserved = {config.get("Gateway"), *(config.get("AuxiliaryAddresses") or {}).values()}
+    for ip in subnet.hosts():
+        address = str(ip)
+        if 2 <= ip.packed[-1] <= 254 and address not in used | reserved:
+            print(address)
+            sys.exit(0)
+sys.exit("No free private IPv4 address for Minikube on the shared Docker network")
+'
+}
+shared_ip() {
+  docker inspect --type container --format "{{with index .NetworkSettings.Networks \"$SHARED_NETWORK\"}}{{.IPAddress}}{{end}}" "$1"
+}
+attach_shared_network() {
+  local container="$1" alias="$2" attached
+  attached=$(docker inspect --type container --format "{{if index .NetworkSettings.Networks \"$SHARED_NETWORK\"}}yes{{end}}" "$container") ||
+    return 1
+  [[ "$attached" == yes ]] && return 0
+  # Keep the existing default route for Compose containers.
+  docker network connect --gw-priority -1 --alias "$alias" "$SHARED_NETWORK" "$container"
+}
+show_shared_network() {
+  info "Shared Docker network: $SHARED_NETWORK"
+  say "  Start Codex: docker run --network $SHARED_NETWORK CODEX_IMAGE"
+  say "  Attach an existing container: docker network connect $SHARED_NETWORK CONTAINER_NAME"
+}
+share_prepared_chain() {
+  [[ -n "$SHARED_NETWORK" ]] || return 0
+  local kind route service target container address alias
+  select_shared_network && ensure_shared_network || return 1
+  show_shared_network
+  for kind in algod kmd indexer; do
+    if ! route=$(service_for_kind "$kind"); then
+      if [[ "$kind" == algod ]]; then fail "Cannot locate the algod service for '$CHAIN_NAME'"; return 1; fi
+      continue
+    fi
+    IFS=$'\t' read -r service target <<< "$route"
+    container=$(compose ps -a -q "$service") || return 1
+    [[ -n "$container" ]] || { warn "No '$CHAIN_NAME' $kind container yet. Retry with 'whctl share $CHAIN_NAME'."; continue; }
+    [[ "$container" != *$'\n'* ]] || { fail "Expected one container for '$CHAIN_NAME' $service"; return 1; }
+    alias="$CHAIN_NAME-$service"
+    [[ ${#alias} -le 63 ]] || alias="$service.$CHAIN_NAME"
+    attach_shared_network "$container" "$alias" || return 1
+    address=$(shared_ip "$container") || return 1
+    say "  AlgoKit $CHAIN_NAME $kind from Docker: http://$alias:$target"
+    if [[ -n "$address" ]]; then say "  AlgoKit $CHAIN_NAME $kind from Kubernetes pods: http://$address:$target"; fi
+  done
+}
+share_chain_one() {
+  prepare_chain "$1" && check_identity || return 1
+  local state
+  state=$(chain_state) || return 1
+  case "$state" in
+    running|partial) share_prepared_chain;;
+    stopped|not-created) warn "AlgoKit '$1' is $state. Run 'whctl chain start $1' to share it.";;
+    *) fail "Cannot share '$1' in state '$state'";;
+  esac
+}
+share_wormhole_node() {
+  [[ -n "$SHARED_NETWORK" ]] || return 0
+  local namespace service managed
+  select_shared_network 1 && ensure_shared_network || return 1
+  namespace=$(k get namespace "$NAMESPACE" --ignore-not-found -o name) || return 1
+  if [[ -z "$namespace" ]]; then k create namespace "$NAMESPACE" || return 1; fi
+  for service in algorand eth-devnet guardian; do
+    managed=$(ns get service "whctl-share-$service" --ignore-not-found \
+      -o 'jsonpath={.metadata.name}{"|"}{.metadata.labels.whctl-managed}') || return 1
+    if [[ -n "$managed" && "$managed" != *'|true' ]]; then
+      fail "Service 'whctl-share-$service' already exists and is managed separately"
+      return 1
+    fi
+  done
+  python3 -c '
+import json
+
+ports = {
+    "algorand": [("algod", "algod", 4001, 31401), ("kmd", "kmd", 4002, 31402),
+                 ("indexer", "indexer", 8980, 31898)],
+    "eth-devnet": [("rpc", 8545, 8545, 31545)],
+    "guardian": [("grpc", 7070, 7070, 31770), ("rest", 7071, 7071, 31771)],
+}
+items = [{
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {"name": f"whctl-share-{app}", "labels": {"whctl-managed": "true"}},
+    "spec": {
+        "type": "NodePort", "selector": {"app": app},
+        "ports": [{"name": name, "port": port, "targetPort": target, "nodePort": node}
+                  for name, target, port, node in endpoints],
+    },
+} for app, endpoints in ports.items()]
+print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+' | ns apply -f - || return 1
+  show_shared_network
+  say "  Wormhole EVM RPC: http://$PROFILE:31545"
+  say "  Wormhole Guardian REST: http://$PROFILE:31771"
+  say "  Wormhole Guardian gRPC: $PROFILE:31770"
+  say "  Wormhole Algorand algod: http://$PROFILE:31401"
+  say "  Wormhole Algorand KMD: http://$PROFILE:31402"
+  say "  Wormhole Algorand Indexer: http://$PROFILE:31898"
+}
+share() {
+  [[ $# -le 1 ]] || { usage 'Usage: share [NAME|--all]'; return 2; }
+  [[ -n "$SHARED_NETWORK" ]] || { fail 'Shared networking is disabled by WHCTL_SHARED_NETWORK'; return 1; }
+  need docker && need python3 || return 1
+  local selector="${1:---all}" name bad=0
+  if [[ "$selector" != --all ]]; then with_chain_lock share_chain_one "$selector"; return $?; fi
+  if cluster_running; then share_wormhole_node || bad=1; fi
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    with_chain_lock share_chain_one "$name" </dev/null || bad=1
+  done < <(chain_names)
+  return "$bad"
 }
 
 # Destructive lifecycle: only the configured profile and discovered LocalNets.
@@ -791,7 +951,17 @@ cluster_start() {
   if cluster_running; then info "Minikube '$PROFILE' already running"; return 0; fi
   need docker || return 1
   docker info >/dev/null 2>&1 || { fail 'Docker daemon unavailable'; return 1; }
-  minikube start -p "$PROFILE" --driver=docker --cpus="$CPUS" --memory="$MEMORY" --disk-size="$DISK"
+  local node_ip network_args=()
+  if [[ -n "$SHARED_NETWORK" ]] && ! docker inspect --type container "$PROFILE" >/dev/null 2>&1; then
+    # If chains were started first, let Minikube join their existing bridge.
+    if [[ "$SHARED_NETWORK" != "$PROFILE" ]]; then ensure_shared_network || return 1; fi
+    if docker network inspect "$SHARED_NETWORK" >/dev/null 2>&1; then
+      need python3 || return 1
+      node_ip=$(free_minikube_ip) || return 1
+      network_args=(--network "$SHARED_NETWORK" --static-ip "$node_ip")
+    fi
+  fi
+  minikube start -p "$PROFILE" --driver=docker --cpus="$CPUS" --memory="$MEMORY" --disk-size="$DISK" "${network_args[@]}"
 }
 check_tilt_context() {
   local ctx
@@ -899,6 +1069,7 @@ devnet_up() {
     args=("$@")
   elif (( $# )); then usage 'Usage: devnet-up [--foreground] [-- TILT_ARGS...]'; return 2; fi
   require_tilt_devnet || return 1
+  share_wormhole_node || return 1
   pid=$(tilt_owned_pid || true)
   [[ -z "$pid" ]] || { info "whctl-managed Tilt already running (PID $pid)"; return 0; }
   if external_tilt_detected; then
@@ -945,9 +1116,14 @@ start() {
   elif (( $# )); then usage 'Usage: start [--all]'; return 2; fi
   cluster_start || return 1
   guardian=$(ns get statefulset/guardian --ignore-not-found -o name) || return 1
-  if [[ -n "$guardian" ]]; then info 'Existing Wormhole deployment preserved; no Tilt reconciliation.'
+  if [[ -n "$guardian" ]]; then
+    share_wormhole_node || return 1
+    info 'Existing Wormhole deployment preserved; no Tilt reconciliation.'
   elif [[ -f "$REPO/Tiltfile" ]] && have tilt; then devnet_up || return 1
-  else warn 'Minikube started, Wormhole not deployed; run devnet-up when ready.'; fi
+  else
+    share_wormhole_node || return 1
+    warn 'Minikube started, Wormhole not deployed; run devnet-up when ready.'
+  fi
   if (( all )); then chain_each start --all; fi
 }
 stop() {
@@ -1224,6 +1400,7 @@ QUICK START
   whctl chain create beta         Create another chain (automatic ports)
   whctl chain list                List AlgoKit chains
   whctl ports [NAME]              Show current RPC endpoints
+  whctl share [NAME|--all]        Attach running devnets to a shared Docker network
   whctl dashboard                 Overview of Wormhole and all chains
   whctl health all                Health check everything
 
@@ -1275,6 +1452,7 @@ ADVANCED COMMANDS
   devnet-up --foreground -- TILT_ARGS...
   WHCTL_PROFILE, WHCTL_NAMESPACE, WHCTL_REPO, WHCTL_STATE,
   WHCTL_ALGOKIT_HOME, WHCTL_CPUS, WHCTL_MEMORY, WHCTL_DISK
+  WHCTL_SHARED_NETWORK            Docker network for new profiles (default profile name)
 
 EXAMPLES
   whctl chain create alpha
@@ -1386,6 +1564,7 @@ main() {
     network) network "$@";;
     verify-network) network && health "$@";;
     ports) ports "$@";;
+    share) share "$@";;
     chain) chain_dispatch "$@";;
     pods) require_cluster && ns get pods -o wide;;
     services) require_cluster && ns get services,endpoints -o wide;;

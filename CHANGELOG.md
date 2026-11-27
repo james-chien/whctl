@@ -6,6 +6,7 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 
 ### Added
 
+- A shared Docker bridge and setup output for connecting Codex or another container to Wormhole and AlgoKit RPCs. The `share` command can also attach running environments.
 - `chain wait NAME [SECONDS]` to wait for LocalNet RPC readiness and `ports NAME` to look up one chain's endpoints.
 - Functional smoke tests for publishing and verifying a signed Wormhole VAA and submitting a confirmed Algorand self-payment.
 - Automatic Tilt registry discovery on supported Minikube profiles, including detection of changes to the host registry port.

@@ -49,6 +49,7 @@ function fixture(t: TestContext) {
         WHCTL_NAMESPACE: 'test-namespace',
         WHCTL_ALGOKIT_HOME: configs,
         WHCTL_STATE: join(root, 'state'),
+        WHCTL_SHARED_NETWORK: '',
         MOCK_LOG: log,
         ...env,
       },
@@ -69,6 +70,21 @@ function dockerMock(f: ReturnType<typeof fixture>) {
 case "$1" in
   info) exit 0;;
   ps) exit "\${IDENTITY_EXIT:-0}";;
+  network)
+    case "$2" in
+      inspect)
+        if [[ "$3" == --format ]]; then printf 'bridge\n'
+        else printf '[{"IPAM":{"Config":[{"Subnet":"172.20.0.0/16","Gateway":"172.20.0.1"}]},"Containers":{"peer":{"IPv4Address":"172.20.0.2/16"}}}]\n'; fi;;
+      connect) touch "$MOCK_LOG.shared.\${@: -1}";;
+      *) exit 90;;
+    esac;;
+  inspect)
+    case "$*" in
+      *'name.minikube.sigs.k8s.io'*) printf 'test-profile\ndevnet-test\n';;
+      *'{{if index'*) if [[ -f "$MOCK_LOG.shared.\${@: -1}" ]]; then printf 'yes\n'; fi;;
+      *'{{.IPAddress}}'*) printf '172.20.0.3\n';;
+      *) exit 90;;
+    esac;;
   volume) [[ "$2" == ls ]] && exit 0;;
   compose)
     shift
@@ -85,6 +101,7 @@ case "$1" in
         exit "\${PS_EXIT:-0}";;
       'ps --status running --services')
         printf '%s\n' "\${RUNNING-algod}" | sed '/^$/d';;
+      'ps -a -q algod') printf 'ab1234567890\n';;
       'port algod 8080') printf '%s\n' "\${ENDPOINT:-127.0.0.1:32101}";;
       'port algod 7833') printf '127.0.0.1:32102\n';;
       'port algod 8980') printf '127.0.0.1:32103\n';;
@@ -156,6 +173,65 @@ test('existing containers are started without recreation', t => {
   assert.equal(f.run(['chain', 'start', 'alpha'], { RUNNING: '' }).code, 0)
   assert.match(f.calls(), / -p test_alpha start$/m)
   assert.doesNotMatch(f.calls(), / up -d/)
+})
+
+test('chain start attaches its RPC container and prints Codex and pod endpoints', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  dockerMock(f)
+  const env = { WHCTL_SHARED_NETWORK: 'devnet-test' }
+  const first = f.run(['chain', 'start', 'alpha'], env)
+  assert.equal(first.code, 0, first.output)
+  assert.match(first.output, /docker run --network devnet-test CODEX_IMAGE/)
+  assert.match(first.output, /http:\/\/alpha-algod:8080/)
+  assert.match(first.output, /http:\/\/172\.20\.0\.3:8080/)
+  assert.match(f.calls(), /docker network connect --gw-priority -1 --alias alpha-algod devnet-test ab1234567890/)
+  assert.equal(f.run(['share', 'alpha'], env).code, 0)
+  assert.equal(f.calls().match(/^docker network connect /gm)?.length, 1)
+})
+
+test('Wormhole setup publishes shared endpoints in the configured namespace', t => {
+  const f = fixture(t)
+  dockerMock(f)
+  f.mock('minikube', 'exit 0')
+  f.mock('kubectl', shell`
+case "$*" in
+  *'get statefulset/guardian'*) printf 'statefulset.apps/guardian';;
+  *'get namespace test-namespace'*) printf 'namespace/test-namespace';;
+  *'get service whctl-share-'*)
+    if [[ "$COLLISION" == true ]]; then printf 'whctl-share-algorand|'; fi;;
+  *'apply -f -'*) cat >> "$MOCK_LOG";;
+  *) exit 90;;
+esac`)
+  const env = { WHCTL_SHARED_NETWORK: 'devnet-test' }
+  const result = f.run(['start'], env)
+  assert.equal(result.code, 0, result.output)
+  assert.match(result.output, /Wormhole EVM RPC: http:\/\/test-profile:31545/)
+  assert.match(result.output, /docker network connect devnet-test CONTAINER_NAME/)
+  assert.match(f.calls(), /kubectl --context=test-profile -n test-namespace apply -f -/)
+  assert.match(f.calls(), /"type": "NodePort".*"nodePort": 31401/)
+  assert.doesNotMatch(f.calls(), /^docker network connect /m)
+  const collision = f.run(['start'], { ...env, COLLISION: 'true' })
+  assert.equal(collision.code, 1)
+  assert.match(collision.output, /already exists and is managed separately/)
+  assert.equal(f.calls().match(/ apply -f -$/gm)?.length, 1)
+})
+
+test('a new Minikube node gets an unused address if LocalNets started first', t => {
+  const f = fixture(t)
+  dockerMock(f)
+  f.mock('minikube', '[[ "$1" == start ]]')
+  f.mock('kubectl', shell`
+case "$*" in
+  *'get statefulset/guardian'*) printf 'statefulset.apps/guardian';;
+  *'get namespace test-namespace'*) printf 'namespace/test-namespace';;
+  *'get service whctl-share-'*) exit 0;;
+  *'apply -f -'*) cat >/dev/null;;
+  *) exit 90;;
+esac`)
+  const result = f.run(['start'], { WHCTL_SHARED_NETWORK: 'devnet-test' })
+  assert.equal(result.code, 0, result.output)
+  assert.match(f.calls(), /minikube start .*--network devnet-test --static-ip 172\.20\.0\.3/)
 })
 
 test('port discovery uses TCP and preserves IPv6 loopback', t => {

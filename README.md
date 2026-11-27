@@ -61,6 +61,20 @@ To switch a whctl-managed background session to Tilt's default foreground view, 
 
 On Docker-backed Minikube with containerd and a loopback registry port, `devnet-up` configures Tilt's local registry and refreshes the published port when it changes. Registry discovery settings supplied by other tools take precedence.
 
+## Connect a Codex container
+
+Wormhole and AlgoKit setup share Minikube's Docker bridge. For the default profile, the bridge is named `wormhole`. Setup prints the Docker commands and endpoint addresses. Docker Engine needs to support `docker network connect --gw-priority` so the LocalNet containers keep their original default routes.
+
+```sh
+./whctl.sh share                                     # Attach environments that are already running
+docker run --network wormhole CODEX_IMAGE            # Add your normal Codex options
+docker network connect wormhole CODEX_CONTAINER     # Or attach an existing container
+```
+
+From the shared network, use the Minikube profile name and the printed NodePorts for Wormhole. For the default profile, the EVM endpoint is `http://wormhole:31545` and the Guardian REST endpoint is `http://wormhole:31771`. A chain named `dev` normally uses `http://dev-algod:8080` and `http://dev-indexer:8980` on Docker. KMD uses the port printed by setup.
+
+From a Kubernetes pod, use the printed Docker IP for the LocalNet endpoint. Run `./whctl.sh share dev` to look it up again after a container restart. Attach trusted local containers to this network because they can access the devnet RPCs.
+
 ## Status, health, and functional checks
 
 | Command | What it checks |
@@ -84,6 +98,7 @@ Smoke tests spend devnet fees and write transactions. The Algorand test requires
 | `WHCTL_STATE` | `${XDG_STATE_HOME:-$HOME/.local/state}/whctl` |
 | `WHCTL_ALGOKIT_HOME` | `${XDG_CONFIG_HOME:-$HOME/.config}/algokit` |
 | `WHCTL_CPUS`, `WHCTL_MEMORY`, `WHCTL_DISK` | `8`, `8192` MiB, `50g` for new Minikube profiles |
+| `WHCTL_SHARED_NETWORK` | The Minikube profile name for new setups. An existing Minikube profile uses its current bridge. Set the variable to an empty value to skip shared networking on subsequent setup calls |
 
 Wormhole's Algorand workload and the AlgoKit LocalNets are separate environments. Use `chain stop NAME` to stop a LocalNet and keep ledger data. `reset`, `delete`, and `devnet-down` require `--yes` and can remove data or workloads. Run `./whctl.sh help all` for their scopes.
 
