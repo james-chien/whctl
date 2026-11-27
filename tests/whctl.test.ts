@@ -1,0 +1,469 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const script = fileURLToPath(new URL('../whctl.sh', import.meta.url))
+
+function shell(strings: TemplateStringsArray, ...values: string[]) {
+  return String.raw(strings, ...values).replaceAll('\\$', '$')
+}
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'whctl-test-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const bin = join(root, 'bin')
+  const configs = join(root, 'algokit configs')
+  const log = join(root, 'commands')
+  mkdirSync(bin)
+  mkdirSync(configs)
+  writeFileSync(log, '')
+
+  function mock(name: string, body: string) {
+    writeFileSync(join(bin, name), '#!/bin/bash\n' +
+      'printf "%s %s\\n" "${0##*/}" "$*" >> "$MOCK_LOG"\n' + body + '\n', { mode: 0o700 })
+  }
+
+  function chain(name: string, config: object = {
+    name: `test_${name}`,
+    services: { algod: { ports: [{ target: 8080, protocol: 'tcp', host_ip: '127.0.0.1' }] } },
+  }) {
+    const dir = join(configs, `sandbox_${name}`)
+    mkdirSync(dir)
+    writeFileSync(join(dir, 'compose.yml'), JSON.stringify(config))
+    return dir
+  }
+
+  function run(args: string[], env: NodeJS.ProcessEnv = {}, entry = script) {
+    const result = spawnSync(entry, args, {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: {
+        PATH: `${bin}:/usr/bin:/bin`,
+        HOME: root,
+        WHCTL_PROFILE: 'test-profile',
+        WHCTL_NAMESPACE: 'test-namespace',
+        WHCTL_ALGOKIT_HOME: configs,
+        WHCTL_STATE: join(root, 'state'),
+        MOCK_LOG: log,
+        ...env,
+      },
+    })
+    assert.ifError(result.error)
+    return { code: result.status, output: result.stdout + result.stderr }
+  }
+
+  return {
+    root, mock, chain, run,
+    calls: () => readFileSync(log, 'utf8'),
+    composeInput: () => JSON.parse(readFileSync(log + '.compose-input', 'utf8')),
+  }
+}
+
+function dockerMock(f: ReturnType<typeof fixture>) {
+  f.mock('docker', shell`
+case "$1" in
+  info) exit 0;;
+  ps) exit "\${IDENTITY_EXIT:-0}";;
+  volume) [[ "$2" == ls ]] && exit 0;;
+  compose)
+    shift
+    [[ "$1" != version ]] || exit 0
+    shift 2
+    file="$2"
+    shift 2
+    [[ "$1" != -p ]] || shift 2
+    case "$*" in
+      'config --format json') cat "$file";;
+      'config --services') printf 'algod\n';;
+      'ps -a --services')
+        printf '%s\n' "\${PRESENT-algod}" | sed '/^$/d'
+        exit "\${PS_EXIT:-0}";;
+      'ps --status running --services')
+        printf '%s\n' "\${RUNNING-algod}" | sed '/^$/d';;
+      'port algod 8080') printf '%s\n' "\${ENDPOINT:-127.0.0.1:32101}";;
+      'port algod 7833') printf '127.0.0.1:32102\n';;
+      'port algod 8980') printf '127.0.0.1:32103\n';;
+      'exec -T algod goal node status') cat >/dev/null;;
+      'up -d --no-recreate')
+        if [[ "$file" == - ]]; then cat > "$MOCK_LOG.compose-input"; fi;;
+      start|stop|restart|'down --volumes --remove-orphans') exit 0;;
+      *) exit 90;;
+    esac;;
+  *) exit 90;;
+esac`)
+}
+
+test('CLI rejects invalid arguments before contacting services', t => {
+  const f = fixture(t)
+  assert.equal(f.run(['help']).code, 0)
+  for (const args of [
+    ['status', 'extra'], ['verify-network', 'extra'], ['chain', 'create', '../other'],
+    ['delete', 'all'], ['devnet-down'], ['chain', 'reset', 'alpha'],
+  ]) {
+    assert.equal(f.run(args).code, 2, args.join(' '))
+  }
+  assert.equal(f.run(['version'], { WHCTL_PROFILE: 'invalid/name' }).code, 2)
+  assert.equal(f.calls(), '')
+})
+
+test('a copy of whctl.sh runs and installs from a directory with no companion files', t => {
+  const f = fixture(t)
+  const dir = join(f.root, 'standalone copy')
+  mkdirSync(dir)
+  const copy = join(dir, 'whctl')
+  copyFileSync(script, copy)
+  const help = f.run(['help', 'all'], {}, copy)
+  assert.equal(help.code, 0, help.output)
+  assert.deepEqual(help, f.run(['help', 'all']))
+
+  const installed = join(f.root, '.local', 'bin', 'whctl')
+  const result = f.run(['install'], {}, copy)
+  assert.equal(result.code, 0, result.output)
+  assert.deepEqual(readFileSync(installed), readFileSync(copy))
+  assert.deepEqual(f.run(['version'], {}, installed), f.run(['version']))
+})
+
+test('failed Docker identity lookup blocks a chain mutation', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  dockerMock(f)
+  assert.equal(f.run(['chain', 'start', 'alpha'], { IDENTITY_EXIT: '1' }).code, 1)
+  assert.doesNotMatch(f.calls(), / up -d| start$/m)
+})
+
+test('service sets must match before a chain is considered running or stopped', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  dockerMock(f)
+  for (const running of ['orphan', '']) {
+    const result = f.run(['chain', 'start', 'alpha'], { PRESENT: 'orphan', RUNNING: running })
+    assert.match(result.output, /state is 'partial'/)
+    assert.equal(result.code, 3)
+  }
+  assert.equal(f.run(['chain', 'start', 'alpha'], { PS_EXIT: '1' }).code, 1)
+  assert.doesNotMatch(f.calls(), / up -d| start$/m)
+})
+
+test('existing containers are started without recreation', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  dockerMock(f)
+  assert.equal(f.run(['chain', 'start', 'alpha'], { RUNNING: '' }).code, 0)
+  assert.match(f.calls(), / -p test_alpha start$/m)
+  assert.doesNotMatch(f.calls(), / up -d/)
+})
+
+test('port discovery uses TCP and preserves IPv6 loopback', t => {
+  const f = fixture(t)
+  f.chain('alpha', {
+    name: 'test_alpha',
+    services: { algod: { ports: [{ target: 8080, protocol: 'udp' }, { target: 8080 }] } },
+  })
+  dockerMock(f)
+  const result = f.run(['ports'], { ENDPOINT: '[::]:32101' })
+  assert.equal(result.code, 0)
+  assert.match(result.output, /alpha\s+algod\s+\[::1\]:32101/)
+  assert.match(f.run(['ports'], { ENDPOINT: '127.0.0.1:65536' }).output, /alpha\s+algod\s+-/)
+  assert.equal(f.run(['network'], { IDENTITY_EXIT: '1' }).code, 1)
+})
+
+test('targeted port lookup inspects only the requested chain', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  f.chain('beta')
+  dockerMock(f)
+  const result = f.run(['ports', 'alpha'])
+  assert.equal(result.code, 0, result.output)
+  assert.match(result.output, /alpha\s+algod\s+127\.0\.0\.1:32101/)
+  assert.doesNotMatch(f.calls(), /sandbox_beta/)
+  assert.equal(f.run(['ports', '--unknown']).code, 2)
+})
+
+test('chain list checks Docker and Compose availability once per listing', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  f.chain('beta')
+  dockerMock(f)
+  const result = f.run(['chain', 'list'])
+  assert.equal(result.code, 0, result.output)
+  assert.match(result.output, /alpha\s+running/)
+  assert.match(result.output, /beta\s+running/)
+  assert.equal(f.calls().match(/^docker info$/gm)?.length, 1)
+  assert.equal(f.calls().match(/^docker compose version$/gm)?.length, 1)
+})
+
+test('chain wait requires healthy RPCs and returns 124 when a stopped chain times out', t => {
+  const f = fixture(t)
+  f.chain('alpha', {
+    name: 'test_alpha',
+    services: { algod: { ports: [8080, 7833, 8980].map(target => ({ target })) } },
+  })
+  dockerMock(f)
+  f.mock('curl', 'exit 0')
+  const stopped = { RUNNING: '' }
+  assert.equal(f.run(['chain', 'health', 'alpha'], stopped).code, 1)
+  assert.equal(f.run(['chain', 'health', '--all'], stopped).code, 0)
+  const expired = f.run(['chain', 'wait', 'alpha', '1'], stopped)
+  assert.equal(expired.code, 124, expired.output)
+  assert.match(expired.output, /Timed out waiting for 'alpha'/)
+  assert.equal(f.run(['chain', 'wait', 'alpha', '0']).code, 2)
+  assert.equal(f.run(['chain', 'wait', 'missing', '4']).code, 3)
+
+  const ready = f.run(['chain', 'wait', 'alpha', '4'])
+  assert.equal(ready.code, 0, ready.output)
+  assert.match(ready.output, /AlgoKit alpha: healthy/)
+  assert.match(f.calls(), /curl .*\/v1\/wallets/)
+  assert.match(f.calls(), /curl .*:32103\/health/)
+})
+
+test('health all checks every chain even when Compose exec reads stdin', t => {
+  const f = fixture(t)
+  for (const name of ['alpha', 'beta']) {
+    f.chain(name, {
+      name: `test_${name}`,
+      services: { algod: { ports: [8080, 7833, 8980].map(target => ({ target })) } },
+    })
+  }
+  dockerMock(f)
+  f.mock('curl', 'exit 0')
+  const result = f.run(['chain', 'health', '--all'])
+  assert.equal(result.code, 0, result.output)
+  assert.match(result.output, /AlgoKit alpha: healthy/)
+  assert.match(result.output, /AlgoKit beta: healthy/)
+})
+
+test('chain smoke confirms a devnet payment and refuses non-DevMode networks', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  const address = 'A'.repeat(58)
+  const txid = 'B'.repeat(52)
+  f.mock('docker', shell`
+case "$1" in
+  info|ps) exit 0;;
+  compose)
+    if [[ "$2" == version ]]; then exit 0; fi
+    case "$*" in
+      *'config --format json') cat "$5";;
+      *'port algod 8080') printf '127.0.0.1:32101\n';;
+      *'goal account list') printf '[online] ${address} ${address} 1000000 microAlgos\n';;
+      *'goal clerk send'*) printf 'Transaction ${txid} committed in round 2\n';;
+      *) exit 90;;
+    esac;;
+  *) exit 90;;
+esac`)
+  f.mock('curl', shell`
+case "$*" in
+  *'/genesis') printf '{"devmode":%s}' "$DEV_MODE";;
+  *'/v2/transactions/pending/${txid}') printf '{"confirmed-round":2}';;
+  *) exit 90;;
+esac`)
+  const refused = f.run(['chain', 'smoke', 'alpha'], { DEV_MODE: 'false' })
+  assert.equal(refused.code, 1, refused.output)
+  assert.doesNotMatch(f.calls(), /goal clerk send/)
+  const confirmed = f.run(['chain', 'smoke', 'alpha'], { DEV_MODE: 'true' })
+  assert.equal(confirmed.code, 0, confirmed.output)
+  assert.match(confirmed.output, /confirmed in round 2/)
+  assert.match(f.calls(), new RegExp(`goal clerk send -f ${address} -t ${address} -a 1`))
+})
+
+test('a fresh legacy chain uses dynamic loopback ports without rewriting its config', t => {
+  const f = fixture(t)
+  const config = {
+    name: 'test_alpha',
+    services: {
+      algod: {
+        ports: [{ target: 8080, published: '4001', mode: 'ingress' }],
+        environment: { SAMPLE: '$value' },
+      },
+    },
+  }
+  const dir = f.chain('alpha', config)
+  dockerMock(f)
+  const result = f.run(['chain', 'start', 'alpha'], { PRESENT: '', RUNNING: '' })
+  assert.equal(result.code, 0, result.output)
+  assert.deepEqual(f.composeInput().services.algod, {
+    ports: [{ target: 8080, host_ip: '127.0.0.1' }],
+    environment: { SAMPLE: '$$value' },
+  })
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'compose.yml'), 'utf8')), config)
+})
+
+test('delete all checks every chain before deleting the cluster or any chain', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  f.chain('beta', {
+    name: 'test_beta',
+    services: { algod: {} },
+    networks: { shared: { name: 'other_network', external: true } },
+  })
+  dockerMock(f)
+  f.mock('minikube', 'exit 0')
+  const result = f.run(['delete', 'all', '--yes'])
+  assert.equal(result.code, 1)
+  assert.match(result.output, /Unsafe shared network/)
+  assert.doesNotMatch(f.calls(), /minikube delete| down --volumes/)
+})
+
+test('delete accepts AlgoKit template mounts and rejects unexpected writable mounts', t => {
+  const f = fixture(t)
+  const mounts = [
+    ['algod_config.json', '/etc/algorand/config.json'],
+    ['algod_network_template.json', '/etc/algorand/template.json'],
+    ['conduit.yml', '/etc/algorand/conduit.yml'],
+    ['goal_mount', '/root/goal_mount'],
+  ]
+  for (const name of ['valid', 'invalid']) {
+    const dir = f.chain(name)
+    writeFileSync(join(dir, 'compose.yml'), JSON.stringify({
+      name: `test_${name}`,
+      services: {
+        algod: {
+          volumes: mounts.map(([file, target]) => ({
+            type: 'bind',
+            source: join(dir, file),
+            target: name === 'invalid' ? '/different' : target,
+          })),
+        },
+      },
+    }))
+  }
+  dockerMock(f)
+  const invalid = f.run(['chain', 'delete', 'invalid', '--yes'])
+  assert.equal(invalid.code, 1)
+  assert.match(invalid.output, /Unexpected writable bind mount/)
+  assert.doesNotMatch(f.calls(), / down --volumes/)
+  const valid = f.run(['chain', 'delete', 'valid', '--yes'])
+  assert.equal(valid.code, 0, valid.output)
+  assert.match(f.calls(), /-p test_valid down --volumes/)
+})
+
+test('start distinguishes a Kubernetes error from an absent Guardian', t => {
+  const f = fixture(t)
+  dockerMock(f)
+  f.mock('minikube', '[[ "$*" == "-p test-profile status" ]]')
+  f.mock('kubectl', 'printf "API forbidden\\n" >&2; exit 1')
+  const result = f.run(['start'])
+  assert.equal(result.code, 1)
+  assert.match(result.output, /API forbidden/)
+  assert.match(f.calls(), /kubectl --context=test-profile -n test-namespace get statefulset\/guardian/)
+})
+
+test('background Tilt launched by reset all releases the chain operation lock', t => {
+  const f = fixture(t)
+  const repo = join(f.root, 'wormhole')
+  mkdirSync(repo)
+  writeFileSync(join(repo, 'Tiltfile'), '')
+  dockerMock(f)
+  f.mock('minikube', 'exit 0')
+  f.mock('kubectl', 'printf "test-profile\\n"')
+  f.mock('ss', 'exit 0')
+  f.mock('pgrep', 'exit 1')
+  f.mock('tilt', "trap 'exit 0' TERM\nwhile :; do sleep 0.1; done")
+
+  try {
+    const result = f.run(['reset', 'all', '--yes'], { WHCTL_REPO: repo })
+    assert.equal(result.code, 0, result.output)
+    assert.match(result.output, /Tilt started in background/)
+    const lock = join(f.root, 'state', 'chain-operations.lock')
+    assert.equal(spawnSync('flock', ['-n', lock, 'true']).status, 0)
+  } finally {
+    assert.equal(f.run(['devnet-stop']).code, 0)
+  }
+})
+
+test('devnet-up reports the missing Tiltfile and accepts a checkout override', t => {
+  const f = fixture(t)
+  const result = f.run(['devnet-up', '--foreground'])
+  assert.equal(result.code, 1)
+  assert.match(result.output, /Wormhole Tiltfile not found at .*\/wormhole\/Tiltfile/)
+  assert.match(result.output, /Set WHCTL_REPO/)
+
+  const repo = join(f.root, 'Wormhole checkout')
+  mkdirSync(repo)
+  writeFileSync(join(repo, 'Tiltfile'), '')
+  f.mock('minikube', 'exit 0')
+  f.mock('kubectl', 'printf "%s\\n" "${MOCK_CONTEXT:-test-profile}"')
+  f.mock('ss', 'exit 0')
+  f.mock('pgrep', 'exit 1')
+  f.mock('tilt', 'pwd')
+  const wrong = f.run(['devnet-up', '--foreground'], { WHCTL_REPO: repo, MOCK_CONTEXT: 'other' })
+  assert.equal(wrong.code, 1)
+  assert.match(wrong.output, /kubectl config use-context test-profile/)
+  assert.doesNotMatch(f.calls(), /^tilt /m)
+  const ready = f.run(['devnet-up', '--foreground'], { WHCTL_REPO: repo })
+  assert.equal(ready.code, 0, ready.output)
+  assert.equal(ready.output.trim(), repo)
+  assert.match(f.calls(), /^tilt up -- --algorand --num=1$/m)
+  const custom = f.run(['devnet-up', '--foreground', '--', '--num=2'], { WHCTL_REPO: repo })
+  assert.equal(custom.code, 0, custom.output)
+  assert.match(f.calls(), /^tilt up -- --num=2$/m)
+})
+
+test('devnet-up provisions Minikube registry discovery and preserves custom discovery', t => {
+  const f = fixture(t)
+  const repo = join(f.root, 'wormhole')
+  mkdirSync(repo)
+  writeFileSync(join(repo, 'Tiltfile'), '')
+  f.mock('docker', '[[ "$*" == "port test-profile 5000/tcp" ]] && printf "127.0.0.1:32803\\n"')
+  f.mock('minikube', '[[ "$*" == *"addons enable registry" ]] && touch "$MOCK_LOG.registry"; exit 0')
+  f.mock('kubectl', shell`
+case "$*" in
+  'config current-context') printf 'test-profile';;
+  *'get node test-profile'*) printf 'containerd://2.3.4';;
+  *'get configmap local-registry-hosting'*) printf '%s' "$DISCOVERY";;
+  *'rollout status daemonset/registry-proxy'*) exit 0;;
+  *'apply -f -'*) cat >> "$MOCK_LOG";;
+  *) exit 90;;
+esac`)
+  f.mock('curl', '[[ -f "$MOCK_LOG.registry" ]]')
+  f.mock('ss', 'exit 0')
+  f.mock('pgrep', 'exit 1')
+  f.mock('tilt', 'exit 0')
+
+  const args = ['devnet-up', '--foreground']
+  const custom = f.run(args, { WHCTL_REPO: repo, DISCOVERY: '|host: "my-registry:5000"' })
+  assert.equal(custom.code, 0, custom.output)
+  assert.doesNotMatch(f.calls(), /addons enable|apply -f/)
+
+  for (const discovery of ['', 'true|host: "127.0.0.1:12345"']) {
+    const result = f.run(args, { WHCTL_REPO: repo, DISCOVERY: discovery })
+    assert.equal(result.code, 0, result.output)
+    assert.match(result.output, /Tilt will push images to the Minikube registry at 127\.0\.0\.1:32803/)
+  }
+  assert.equal(f.calls().match(/addons enable registry/g)?.length, 1)
+  assert.equal(f.calls().match(/apply -f -/g)?.length, 2)
+  assert.match(f.calls(), /host: "127\.0\.0\.1:32803"/)
+  assert.match(f.calls(), /hostFromContainerRuntime: "127\.0\.0\.1:5000"/)
+})
+
+test('health requires both RPCs and validates Ethereum JSON-RPC responses', t => {
+  const f = fixture(t)
+  f.mock('minikube', 'exit 0')
+  f.mock('kubectl', shell`
+case "$*" in
+  *' get statefulset/'*) printf '1|1';;
+  *' port-forward '*)
+    if [[ "$*" == *svc/algorand* && "$MISSING_SERVICE" == 1 ]]; then exit 1; fi
+    printf 'Forwarding from 127.0.0.1:32101 -> 8545\n'
+    exec sleep 10;;
+  *) exit 90;;
+esac`)
+  f.mock('curl', shell`
+if [[ "$*" == *eth_blockNumber* ]]; then
+  default='{"jsonrpc":"2.0","id":1,"result":"0xabc"}'
+  printf '%s\n' "\${ETH_RESPONSE-$default}"
+fi`)
+  const healthy = f.run(['health'])
+  assert.equal(healthy.code, 0, healthy.output)
+  const missing = f.run(['health'], { MISSING_SERVICE: '1' })
+  assert.equal(missing.code, 1)
+  assert.match(missing.output, /algorand:4001 port-forward probe unavailable/)
+  const invalid = f.run(['health'], { ETH_RESPONSE: '{"result":"garbage"}' })
+  assert.equal(invalid.code, 1)
+  assert.match(invalid.output, /invalid block number response/)
+})

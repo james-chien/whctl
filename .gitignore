@@ -1,0 +1,22 @@
+# Local environment overrides and credentials
+.env
+.env.*
+!.env.example
+/.kube/
+/kubeconfig
+
+# Local runtime data and diagnostics
+/.whctl/
+/.whctl-state/
+/diagnostics/
+/diagnostics-*/
+*.log
+
+# Test output and editor files
+/coverage/
+/node_modules/
+*.tsbuildinfo
+__pycache__/
+*.swp
+*~
+.DS_Store

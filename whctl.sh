@@ -1,0 +1,1401 @@
+#!/usr/bin/env bash
+# whctl — Wormhole devnet and AlgoKit LocalNet management.
+
+# --- Settings and shared helpers ---
+set -uo pipefail
+umask 077
+
+VERSION=1.0.1
+PROFILE="${WHCTL_PROFILE:-${WORMHOLECTL_PROFILE:-wormhole}}"
+NAMESPACE="${WHCTL_NAMESPACE:-${WORMHOLECTL_NAMESPACE:-wormhole}}"
+REPO="${WHCTL_REPO:-${WORMHOLECTL_REPO:-$HOME/wormhole}}"
+STATE="${WHCTL_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/whctl}"
+ALGOKIT_HOME="${WHCTL_ALGOKIT_HOME:-${ALGOKIT_LOCALNET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/algokit}}"
+CPUS="${WHCTL_CPUS:-8}"
+MEMORY="${WHCTL_MEMORY:-8192}"
+DISK="${WHCTL_DISK:-50g}"
+
+say() { printf '%s\n' "$*"; }
+info() { printf '[INFO] %s\n' "$*"; }
+warn() { printf '[WARN] %s\n' "$*" >&2; }
+fail() { printf '[ERROR] %s\n' "$*" >&2; return 1; }
+usage() { printf '[ERROR] %s\n' "$*" >&2; return 2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+need() { have "$1" || fail "Missing command: $1"; }
+valid_name() { [[ "$1" =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
+valid_path() { [[ "$1" != *$'\t'* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]; }
+init_state() { mkdir -p -m 700 -- "$STATE" && chmod 700 -- "$STATE"; }
+validate_env() {
+  valid_name "$PROFILE" && valid_name "$NAMESPACE" || { usage 'Invalid Minikube profile/namespace'; return 2; }
+  valid_path "$REPO" && valid_path "$STATE" && valid_path "$ALGOKIT_HOME" || { usage 'Paths must not contain tabs/newlines'; return 2; }
+  return 0
+}
+
+local_curl() { curl --noproxy '*' "$@"; }
+
+# --- Minikube and Kubernetes access ---
+# --- Kubernetes is always pinned to the Wormhole Minikube profile. ---
+k() {
+  if have kubectl; then command kubectl --context="$PROFILE" "$@"
+  elif have minikube; then command minikube -p "$PROFILE" kubectl -- "$@"
+  else fail 'kubectl/minikube unavailable'; fi
+}
+ns() { k -n "$NAMESPACE" "$@"; }
+cluster_running() { have minikube && minikube -p "$PROFILE" status >/dev/null 2>&1; }
+require_cluster() {
+  need minikube || return 1
+  cluster_running || fail "Minikube profile '$PROFILE' is unavailable. Run 'minikube -p $PROFILE status' for details or 'whctl start' to start it."
+}
+exists() { ns get "$1" -o name >/dev/null 2>&1; }
+
+# --- AlgoKit Compose discovery and preflight ---
+# --- AlgoKit discovery: no registry, no ownership of Wormhole K8s resources. ---
+chain_names() {
+  local dir base name
+  [[ -d "$ALGOKIT_HOME" ]] || return 0
+  for dir in "$ALGOKIT_HOME"/sandbox "$ALGOKIT_HOME"/sandbox_*; do
+    [[ -d "$dir" && ! -L "$dir" ]] || continue
+    base="${dir##*/}"
+    if [[ "$base" == sandbox ]]; then name=sandbox
+    else name="${base#sandbox_}"; fi
+    valid_name "$name" && printf '%s\n' "$name"
+  done | LC_ALL=C sort -u
+}
+find_compose() {
+  local dir="$1" candidate found='' count=0
+  for candidate in "$dir"/compose.yaml "$dir"/compose.yml "$dir"/docker-compose.yaml "$dir"/docker-compose.yml; do
+    if [[ -f "$candidate" && ! -L "$candidate" ]]; then found="$candidate"; ((count+=1)); fi
+  done
+  (( count == 1 )) || return 1
+  printf '%s\n' "$found"
+}
+resolve_chain() {
+  local name="${1:-}"
+  valid_name "$name" || { usage 'Chain name must be lowercase DNS-safe'; return 2; }
+  CHAIN_NAME="$name"
+  if [[ "$name" == sandbox ]]; then CHAIN_DIR="$ALGOKIT_HOME/sandbox"
+  else CHAIN_DIR="$ALGOKIT_HOME/sandbox_$name"; fi
+  [[ -d "$CHAIN_DIR" && ! -L "$CHAIN_DIR" ]] || { fail "AlgoKit LocalNet '$name' not found in $ALGOKIT_HOME"; return 3; }
+  CHAIN_FILE=$(find_compose "$CHAIN_DIR") || {
+    fail "Expected exactly one Compose file in $CHAIN_DIR (none or ambiguous)"; return 3;
+  }
+}
+require_compose() {
+  need docker && need python3 || return 1
+  docker info >/dev/null 2>&1 || { fail 'Docker daemon unavailable'; return 1; }
+  docker compose version >/dev/null 2>&1 || { fail 'Docker Compose v2 is required'; return 1; }
+}
+config_json() { printf '%s\n' "$CHAIN_CONFIG"; }
+prepare_chain() {
+  resolve_chain "$1" || return $?
+  require_compose || return 1
+  load_chain_config
+}
+load_chain_config() {
+  # Use one normalized configuration for each prepared chain.
+  CHAIN_CONFIG=$(docker compose --project-directory "$CHAIN_DIR" -f "$CHAIN_FILE" config --format json) ||
+    { fail "Invalid Compose config for '$CHAIN_NAME'"; return 3; }
+  CHAIN_PROJECT=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("name",""))' <<< "$CHAIN_CONFIG") ||
+    { fail "Invalid Compose config for '$CHAIN_NAME'"; return 3; }
+  [[ "$CHAIN_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { fail 'Invalid or missing Compose project name'; return 3; }
+}
+compose() { docker compose --project-directory "$CHAIN_DIR" -f "$CHAIN_FILE" -p "$CHAIN_PROJECT" "$@"; }
+# Docker labels ensure that a same-named project belonging to a different
+# directory cannot be accidentally stopped or started by this tool.
+check_identity() {
+  local id working expected ids
+  expected=$(cd -- "$CHAIN_DIR" && pwd -P) || return 1
+  ids=$(docker ps -a --filter "label=com.docker.compose.project=$CHAIN_PROJECT" --format '{{.ID}}') || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    working=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$id" 2>/dev/null) || return 1
+    [[ "$working" == "$expected" ]] || {
+      fail "Project '$CHAIN_PROJECT' contains container $id from '$working'; refusing takeover"; return 3;
+    }
+  done <<< "$ids"
+  # Also catch a project created by AlgoKit with an explicit -p name that
+  # differs from the name inferred from its Compose configuration.
+  local other_project
+  ids=$(docker ps -a --filter "label=com.docker.compose.project.working_dir=$expected" --format '{{.ID}}') || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    other_project=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$id" 2>/dev/null) || return 1
+    [[ "$other_project" == "$CHAIN_PROJECT" ]] || {
+      fail "Config directory already belongs to Compose project '$other_project' (expected '$CHAIN_PROJECT')"; return 3;
+    }
+  done <<< "$ids"
+}
+check_unique_project() {
+  local other old_dir old_file old_project
+  for other in $(chain_names); do
+    [[ "$other" != "$CHAIN_NAME" ]] || continue
+    if [[ "$other" == sandbox ]]; then old_dir="$ALGOKIT_HOME/sandbox"
+    else old_dir="$ALGOKIT_HOME/sandbox_$other"; fi
+    old_file=$(find_compose "$old_dir") || continue
+    old_project=$(docker compose --project-directory "$old_dir" -f "$old_file" config --format json 2>/dev/null |
+      python3 -c 'import json,sys; print(json.load(sys.stdin).get("name",""))' 2>/dev/null) || continue
+    [[ "$old_project" != "$CHAIN_PROJECT" ]] || {
+      fail "'$CHAIN_NAME' and '$other' share Compose project '$CHAIN_PROJECT'; unsafe to manage independently"; return 3;
+    }
+  done
+}
+chain_state() {
+  local expected present running
+  expected=$(compose config --services | LC_ALL=C sort -u) || return 1
+  present=$(compose ps -a --services | LC_ALL=C sort -u) || return 1
+  running=$(compose ps --status running --services | LC_ALL=C sort -u) || return 1
+  if [[ -z "$expected" ]]; then printf 'invalid'
+  elif [[ -z "$present" ]]; then printf 'not-created'
+  elif [[ "$present" == "$expected" && -z "$running" ]]; then printf 'stopped'
+  elif [[ "$present" == "$expected" && "$running" == "$expected" ]]; then printf 'running'
+  else printf 'partial'; fi
+}
+# AlgoKit host ports (4001/4002) differ from container ports (8080/7833).
+# Match the actual internal target port in normalized Compose JSON.
+service_for_kind() {
+  local kind="$1"
+  config_json | python3 -c '
+import json,sys
+kind=sys.argv[1]
+candidates={"algod":(8080,4001),"kmd":(7833,4002),"indexer":(8980,),"tealdbg":(9392,),"postgres":(5432,)}
+if kind not in candidates: sys.exit(3)
+d=json.load(sys.stdin); found=[]
+for name,svc in (d.get("services") or {}).items():
+ for p in svc.get("ports",[]) or []:
+  if isinstance(p,dict) and p.get("protocol","tcp") == "tcp" and int(p.get("target",-1)) in candidates[kind]:
+   found.append((name,int(p["target"])))
+if len(found)!=1: sys.exit(3)
+print("%s\t%s" % found[0])
+' "$kind"
+}
+
+endpoint() {
+  local kind="$1" route service target address port
+  route=$(service_for_kind "$kind" 2>/dev/null) || return 1
+  IFS=$'\t' read -r service target <<< "$route"
+  address=$(compose port "$service" "$target" 2>/dev/null) || return 1
+  address="${address%%$'\n'*}"
+  [[ -n "$address" ]] || return 1
+  port="${address##*:}"
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || return 1
+  case "$address" in
+    127.0.0.1:*|0.0.0.0:*) printf '127.0.0.1:%s\n' "$port";;
+    \[::\]:*|\[::1\]:*) printf '[::1]:%s\n' "$port";;
+    *) return 1;; esac
+}
+
+chain_preflight() {
+  [[ $# -eq 1 ]] || { usage 'Usage: chain preflight NAME'; return 2; }
+  prepare_chain "$1" && check_unique_project && check_identity || return 1
+  config_json | python3 -c '
+import json,sys
+c=json.load(sys.stdin); errors=[]; warnings=[]
+services=c.get("services") or {}
+if not services: errors.append("No Compose services")
+for name,s in services.items():
+ if s.get("network_mode")=="host": errors.append(name+": host network forbidden")
+ if s.get("privileged"): warnings.append(name+": privileged container")
+ if s.get("container_name"): warnings.append(name+": fixed container_name may conflict across chains")
+ for p in s.get("ports",[]) or []:
+  if not isinstance(p,dict): errors.append(name+": unsupported port definition"); continue
+  if p.get("mode") not in (None,"host","ingress"): errors.append(name+": unknown port mode")
+  if p.get("published") and p.get("host_ip") not in ("127.0.0.1","::1"):
+   warnings.append(name+": original Compose publishes a port beyond localhost")
+project=c.get("name","")
+for name,v in (c.get("volumes") or {}).items():
+ if v.get("external"): errors.append("external volume: "+name+" (shared ledger risk)")
+ effective=v.get("name","")
+ if effective and not (effective.startswith(project+"_") or effective.startswith(project+"-")):
+  errors.append("volume outside project prefix: "+effective)
+for w in sorted(set(warnings)): print("[WARN] "+w, file=sys.stderr)
+for e in sorted(set(errors)): print("[ERROR] "+e, file=sys.stderr)
+if errors: sys.exit(3)
+print("[INFO] Compose structure inspected; project="+c.get("name","?"))
+' || return 3
+  info 'Preflight passed for configuration and project identity.'
+  warn 'Genesis and volume independence are NOT guaranteed by Compose preflight.'
+}
+
+# --- AlgoKit LocalNet lifecycle ---
+# Locate the Python interpreter belonging to the installed AlgoKit CLI.
+# pipx/uv installs AlgoKit into an isolated Python venv, not system python3.
+algokit_python() {
+  local exe shebang candidate
+  exe=$(command -v algokit) || { fail 'AlgoKit CLI missing'; return 1; }
+  exe=$(readlink -f -- "$exe") || return 1
+  shebang=$(head -n 1 -- "$exe" 2>/dev/null) || return 1
+  case "$shebang" in
+    '#!'/*)
+      candidate="${shebang#\#!}"
+      candidate="${candidate%% *}"
+      if [[ -x "$candidate" ]] && "$candidate" -c 'import algokit.core.sandbox' >/dev/null 2>&1; then
+        printf '%s\n' "$candidate"; return 0
+      fi;;
+  esac
+  if python3 -c 'import algokit.core.sandbox' >/dev/null 2>&1; then
+    command -v python3; return 0
+  fi
+  fail 'Cannot import AlgoKit Python templates; install AlgoKit with pipx/uv and ensure its CLI is on PATH'
+}
+
+# Creates only a NEW named AlgoKit LocalNet. Uses AlgoKit's installed template
+# functions; never copies a live ledger or resets an existing Docker project.
+chain_create_one() (
+  local name="$1" no_start="$2" py target temp project ids
+  valid_name "$name" || { usage 'Usage: chain create NAME [--no-start] (lowercase names)'; return 2; }
+  case "$name" in sandbox|algorand|guardian|spy|eth-devnet)
+    fail "Reserved chain name: $name"; return 3;; esac
+  target="$ALGOKIT_HOME/sandbox_$name"
+  [[ ! -e "$target" && ! -L "$target" ]] || { fail "'$name' already exists; refusing overwrite: $target"; return 3; }
+  require_compose && need algokit && need mktemp && need mv || return 1
+  py=$(algokit_python) || return 1
+  [[ ! -L "$ALGOKIT_HOME" ]] || { fail 'AlgoKit config root must not be a symlink'; return 3; }
+  mkdir -p -m 700 -- "$ALGOKIT_HOME" || return 1
+  project="algokit_sandbox_$name"
+  ids=$(docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.ID}}') || return 1
+  if [[ -n "$ids" ]]; then
+    fail "Docker Compose project '$project' already exists; refusing overwrite"; return 3
+  fi
+  temp=$(mktemp -d "$ALGOKIT_HOME/.whctl-create-$name.XXXXXX") || return 1
+  trap '[[ ! -d "$temp" ]] || rm -rf -- "$temp"' EXIT
+  info "Generating independent AlgoKit LocalNet '$name' (no existing containers touched)"
+  "$py" - "$temp" "$name" <<'PYALGOKIT'
+from pathlib import Path
+import re
+import secrets
+import sys
+from algokit.core import sandbox
+
+target, name = Path(sys.argv[1]), sys.argv[2]
+project = f"algokit_sandbox_{name}"
+compose = sandbox.get_docker_compose_yml(name=project)
+
+# The official template publishes fixed ports. Replace ALL published ports
+# (including postgres) with Docker-assigned, loopback-only host ports.
+pattern = re.compile(r'(?m)^(\s*-\s*)(["\']?)([0-9]{1,5}):([0-9]{1,5})(?:/(tcp|udp))?\2[ \t]*$')
+found = []
+def dynamic_port(m):
+    found.append(int(m.group(4)))
+    protocol = f"/{m.group(5)}" if m.group(5) else ""
+    return f'{m.group(1)}"127.0.0.1::{m.group(4)}{protocol}"'
+compose = pattern.sub(dynamic_port, compose)
+if not {8080, 7833, 8980, 9392}.issubset(found):
+    raise SystemExit("Unsupported AlgoKit Compose template: expected internal ports 8080, 7833, 8980, 9392")
+if re.search(r'(?m)^\s*-\s*["\']?[0-9]{2,5}:[0-9]{2,5}', compose):
+    raise SystemExit("Fixed host port remains in generated Compose file; refusing creation")
+
+network = sandbox.get_algod_network_template()
+# Fresh network name changes the genesis hash; never alter after first start.
+unique_name = f"wh-{name[:10]}-{secrets.token_hex(6)}"
+network, changed = re.subn(r'("NetworkName"\s*:\s*")[^"]+(")', lambda m: m.group(1)+unique_name+m.group(2), network)
+if changed != 1:
+    raise SystemExit("Cannot safely set a unique AlgoKit genesis network name")
+
+files = {
+    "docker-compose.yml": compose,
+    "conduit.yml": sandbox.get_conduit_yaml(),
+    "algod_config.json": sandbox.get_config_json(),
+    "algod_network_template.json": network,
+}
+for filename, content in files.items():
+    path = target / filename
+    path.write_text(content, encoding="utf-8")
+
+    if filename == "docker-compose.yml":
+        path.chmod(0o600)
+    else:
+        path.chmod(0o644)
+(target / "goal_mount").mkdir(mode=0o700)
+PYALGOKIT
+  if (( $? != 0 )); then fail "AlgoKit template generation failed; '$name' not created"; return 1; fi
+  # Validate the effective configuration before publishing the directory.
+  docker compose --project-directory "$temp" -f "$temp/docker-compose.yml" config --format json |
+    python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+ports = [p for service in c["services"].values() for p in service.get("ports", [])]
+if c["name"] != sys.argv[1] or not ports or any(
+    p.get("host_ip") != "127.0.0.1" or p.get("published") for p in ports
+):
+    sys.exit("Generated Compose project or port bindings are unsafe")
+' "$project" || {
+    fail 'Generated Compose config rejected; no chain created'; return 1;
+  }
+  [[ ! -e "$target" && ! -L "$target" ]] || { fail 'Target appeared during generation; refusing overwrite'; return 3; }
+  mv -nT -- "$temp" "$target" || return 1
+  [[ ! -d "$temp" ]] || { fail 'Target appeared during generation; refusing overwrite'; return 3; }
+  trap - EXIT
+  info "Created '$name' at $target (Docker chooses free 127.0.0.1 host ports)"
+  if (( no_start )); then
+    info "Next: whctl chain start $name"
+    return 0
+  fi
+  chain_start_one "$name" || {
+    warn "Creation succeeded, but startup failed. Config preserved: $target"
+    return 1
+  }
+  chain_ports_one "$name"
+)
+
+# Existing AlgoKit configs that have not yet created containers: apply an
+# ephemeral port override. whctl-created configs already persist dynamic ports.
+# JSON is valid YAML; Docker Compose accepts it on stdin (-f -).
+start_new_chain() {
+  local config
+  config=$(config_json | python3 -c '
+import json,sys
+c=json.load(sys.stdin)
+for name,s in (c.get("services") or {}).items():
+ if s.get("network_mode")=="host": raise SystemExit("Host network forbidden")
+ for p in s.get("ports",[]) or []:
+  if not isinstance(p,dict): raise SystemExit("Unsupported Compose port definition")
+  p.pop("published",None)
+  p["host_ip"]="127.0.0.1"
+  p.pop("mode",None)
+# Compose interpolates input a second time; $$ preserves literal dollars.
+def esc(v):
+ if isinstance(v,str): return v.replace("$","$$")
+ if isinstance(v,list): return [esc(x) for x in v]
+ if isinstance(v,dict): return {k:esc(x) for k,x in v.items()}
+ return v
+print(json.dumps(esc(c)))
+') || return 1
+  docker compose --project-directory "$CHAIN_DIR" -f - -p "$CHAIN_PROJECT" up -d --no-recreate <<< "$config"
+}
+chain_start_one() {
+  local name="$1" state
+  chain_preflight "$name" || return 1
+  state=$(chain_state) || return 1
+  case "$state" in
+    running) info "AlgoKit '$name' already running; preserving containers and ports";;
+    stopped)
+      info "Starting existing '$name' containers without recreation. Run 'whctl ports' to check the current endpoints."
+      compose start || return 1;;
+    not-created)
+      info "Starting '$name' with OS-assigned 127.0.0.1 Host ports"
+      if config_json | python3 -c '
+import json,sys
+c=json.load(sys.stdin); ports=[p for s in c.get("services",{}).values() for p in (s.get("ports") or [])]
+if not ports or any(p.get("published") or p.get("host_ip")!="127.0.0.1" for p in ports): sys.exit(1)
+'; then
+        # whctl-generated Compose is already persistent and uses dynamic ports.
+        compose up -d --no-recreate || return 1
+      else
+        # Legacy AlgoKit config: keep the file untouched; override only at creation.
+        start_new_chain || { fail "Failed to start '$name'; no automatic cleanup performed"; return 1; }
+      fi;;
+    *) fail "'$name' state is '$state'; refusing unsafe reconciliation"; return 3;;
+  esac
+  info "AlgoKit '$name' startup requested. Run 'whctl chain wait $name' to wait for RPCs."
+}
+chain_stop_one() {
+  local name="$1" state
+  prepare_chain "$name" && check_unique_project && check_identity || return 1
+  state=$(chain_state) || return 1
+  case "$state" in
+    not-created|stopped) info "AlgoKit '$name' already stopped";;
+    running|partial) compose stop && info "Stopped '$name' (no volume deletion)";;
+    *) fail "Unsafe Compose state '$state'"; return 3;;
+  esac
+}
+chain_restart_one() {
+  local name="$1" state
+  prepare_chain "$name" && check_unique_project && check_identity || return 1
+  state=$(chain_state) || return 1
+  [[ "$state" == running ]] || { fail "'$name' is $state; use chain start instead"; return 3; }
+  compose restart && info "Restarted '$name' and preserved its containers. Run 'whctl ports' to check the current endpoints."
+}
+with_chain_lock() {
+  init_state && need flock || return 1
+  ( flock -x 9 || exit 1; "$@" ) 9>"$STATE/chain-operations.lock"
+}
+chain_each() {
+  local action="$1" selector="${2:-}" name bad=0 count=0
+  [[ -n "$selector" ]] || { usage "Usage: chain $action NAME|--all"; return 2; }
+  if [[ "$selector" == --all ]]; then
+    while IFS= read -r name; do
+      [[ -n "$name" ]] || continue
+      ((count+=1))
+      with_chain_lock "chain_${action}_one" "$name" || bad=1
+    done < <(chain_names)
+    (( count )) || warn 'No AlgoKit LocalNet configurations found.'
+    (( bad == 0 ))
+  else with_chain_lock "chain_${action}_one" "$selector"; fi
+}
+
+# Destructive lifecycle: only the configured profile and discovered LocalNets.
+chain_destroy_preflight() {
+  local name="$1" action="$2" v owner configured existing
+  chain_preflight "$name" || return 1
+  # Refuse shared/external networks and unexpected host mounts. Only the
+  # LocalNet directory may be bind-mounted; never erase arbitrary host paths.
+  config_json | python3 -c '
+import json,sys,os
+c=json.load(sys.stdin); root=os.path.realpath(sys.argv[1]); project=sys.argv[2]
+# AlgoKit templates mount these configuration files and the scratch directory
+# with write access. Match both the LocalNet source and the container target.
+allowed_writable = {
+ "algod_config.json": "/etc/algorand/config.json",
+ "algod_network_template.json": "/etc/algorand/template.json",
+ "conduit.yml": "/etc/algorand/conduit.yml",
+ "goal_mount": "/root/goal_mount",
+}
+for n in (c.get("networks") or {}).values():
+ if n.get("external") or not n.get("name", "").startswith(project+"_"): sys.exit("Unsafe shared network")
+for s in c.get("services",{}).values():
+ for v in s.get("volumes",[]):
+  if v.get("type") != "bind":
+   continue
+  source = os.path.abspath(v["source"])
+  resolved = os.path.realpath(source)
+  if os.path.commonpath([root, resolved]) != root:
+   sys.exit("Bind mount outside LocalNet directory")
+  if not v.get("read_only") and (
+      resolved != source or allowed_writable.get(os.path.relpath(resolved, root)) != v["target"]
+  ):
+   sys.exit("Unexpected writable bind mount: " + source)
+' "$CHAIN_DIR" "$CHAIN_PROJECT" || return 1
+  if [[ "$action" == reset && -L "$CHAIN_DIR/goal_mount" ]]; then
+    fail 'goal_mount is a symlink'; return 1
+  fi
+  # Verify no configured volume is owned by another project.
+  local configured
+  configured=$(config_json | python3 -c 'import json,sys; print("\n".join(v["name"] for v in (json.load(sys.stdin).get("volumes") or {}).values()))') || return 1
+  existing=$(docker volume ls --format '{{.Name}}') || return 1
+  while IFS= read -r v; do
+    [[ -n "$v" ]] || continue
+    if grep -Fxq -- "$v" <<< "$existing"; then
+      owner=$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$v") || return 1
+      [[ "$owner" == "$CHAIN_PROJECT" ]] || { fail "Volume $v is not owned by $CHAIN_PROJECT"; return 1; }
+    fi
+  done <<< "$configured"
+}
+chain_destroy_one() {
+  local name="$1" action="$2" volumes v
+  chain_destroy_preflight "$name" "$action" || return 1
+  info "Deleting containers and volumes for $name ($CHAIN_PROJECT)"
+  compose down --volumes --remove-orphans || return 1
+  volumes=$(docker volume ls --filter "label=com.docker.compose.project=$CHAIN_PROJECT" --format '{{.Name}}') || return 1
+  while IFS= read -r v; do
+    [[ -n "$v" ]] || continue
+    docker volume rm "$v" || return 1
+  done <<< "$volumes"
+  if [[ "$action" == delete ]]; then
+    [[ ! -L "$ALGOKIT_HOME" && ! -L "$CHAIN_DIR" ]] || return 1
+    rm -rf -- "$CHAIN_DIR" || return 1
+    info "Deleted LocalNet $name"
+  else
+    # Keep genesis template and config; clear local goal scratch data too.
+    [[ ! -L "$CHAIN_DIR/goal_mount" ]] || { fail 'goal_mount is a symlink'; return 1; }
+    rm -rf -- "$CHAIN_DIR/goal_mount" || return 1
+    mkdir -m 700 -- "$CHAIN_DIR/goal_mount" || return 1
+    local f
+    for f in algod_network_template.json algod_config.json conduit.yml; do
+      if [[ -f "$CHAIN_DIR/$f" && ! -L "$CHAIN_DIR/$f" ]]; then chmod 644 -- "$CHAIN_DIR/$f" || return 1; fi
+    done
+    chain_start_one "$name"
+  fi
+}
+chain_destroy_many() {
+  local action="$1" selector="$2" name names include_wormhole="${3:-0}"
+  [[ ! -L "$ALGOKIT_HOME" ]] || { fail 'AlgoKit config root is a symlink'; return 1; }
+  if [[ "$selector" != --all ]]; then chain_destroy_one "$selector" "$action"; return $?; fi
+  names=$(chain_names) || return 1
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    chain_destroy_preflight "$name" "$action" || return 1
+  done <<< "$names"
+  if (( include_wormhole )); then wormhole_destroy "$action" || return 1; fi
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    chain_destroy_one "$name" "$action" || return 1
+  done <<< "$names"
+  return 0
+}
+
+# --- AlgoKit LocalNet inspection ---
+chain_list() {
+  local name state rpc found=0 compose_ready=''
+  printf '%-20s %-14s %-12s %s\n' ALGOKIT STATE ALGOD_RPC COMPOSE_DIR
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    ((found+=1))
+    if ! resolve_chain "$name" 2>/dev/null; then
+      printf '%-20s %-14s %-12s %s\n' "$name" invalid-config - "$ALGOKIT_HOME"
+      continue
+    fi
+    if [[ -z "$compose_ready" ]]; then
+      if require_compose 2>/dev/null; then compose_ready=yes; else compose_ready=no; fi
+    fi
+    if [[ "$compose_ready" == no ]]; then
+      state=unchecked; rpc=-
+    elif load_chain_config 2>/dev/null && check_identity 2>/dev/null; then
+      state=$(chain_state) || state=error
+      rpc=$(endpoint algod 2>/dev/null) || rpc=-
+    else state=invalid-config; rpc=-; fi
+    printf '%-20s %-14s %-12s %s\n' "$name" "$state" "$rpc" "$CHAIN_DIR"
+  done < <(chain_names)
+  (( found )) || info "No AlgoKit LocalNet configs found in $ALGOKIT_HOME"
+}
+chain_status() {
+  if (( $# == 0 )); then chain_list; return; fi
+  [[ $# -eq 1 ]] || { usage 'Usage: chain status [NAME]'; return 2; }
+  prepare_chain "$1" && check_identity || return 1
+  say "=== AlgoKit $CHAIN_NAME / project $CHAIN_PROJECT ==="
+  compose ps -a || return 1
+  show_chain_ports
+}
+chain_ports_one() {
+  prepare_chain "$1" && check_identity || return 1
+  show_chain_ports
+}
+show_chain_ports() {
+  local kind ep
+  for kind in algod kmd indexer tealdbg postgres; do
+    ep=$(endpoint "$kind" 2>/dev/null) || ep=-
+    printf '%-16s %-10s %s\n' "$CHAIN_NAME" "$kind" "$ep"
+  done
+}
+ports() {
+  [[ $# -le 1 ]] || { usage 'Usage: ports [NAME]'; return 2; }
+  if (( $# )); then valid_name "$1" || { usage 'Usage: ports [NAME]'; return 2; }; fi
+  local name bad=0
+  printf '%-16s %-10s %s\n' ALGOKIT SERVICE HOST_ENDPOINT
+  if (( $# )); then chain_ports_one "$1"; return $?; fi
+  while IFS= read -r name; do
+    [[ -z "$name" ]] || chain_ports_one "$name" || bad=1
+  done < <(chain_names)
+  return "$bad"
+}
+chain_goal() {
+  prepare_chain "$1" && check_identity || return 1
+  run_chain_goal "$2"
+}
+run_chain_goal() {
+  local action="$1" service
+  service=$(service_for_kind algod) || { fail 'Cannot locate AlgoKit algod service'; return 3; }
+  service="${service%%$'\t'*}"
+  case "$action" in
+    status) compose exec -T "$service" goal node status;;
+    partkeys) compose exec -T "$service" goal account listpartkeys;;
+  esac
+}
+chain_health_one() {
+  local name="$1" strict="${2:-0}" state ep
+  prepare_chain "$name" && check_identity || return 1
+  state=$(chain_state) || return 1
+  if [[ "$state" == stopped || "$state" == not-created ]]; then
+    if (( strict )); then fail "AlgoKit $name: $state"; return 1; fi
+    warn "AlgoKit $name: $state (skipped)"
+    return 0
+  fi
+  [[ "$state" == running ]] || { fail "AlgoKit $name: $state"; return 1; }
+  ep=$(endpoint algod) || { fail "AlgoKit $name: algod Host endpoint not found"; return 1; }
+  if ! local_curl -fsS --connect-timeout 2 --max-time 6 "http://$ep/health" >/dev/null 2>&1; then
+    fail "AlgoKit $name: algod /health failed at $ep"; return 1
+  fi
+  if ! run_chain_goal status >/dev/null 2>&1; then
+    fail "AlgoKit $name: goal node status failed"; return 1
+  fi
+  local kmd_ep indexer_ep
+  kmd_ep=$(endpoint kmd) || { fail "AlgoKit $name: KMD endpoint missing"; return 1; }
+  if ! local_curl -fsS --connect-timeout 2 --max-time 6 \
+      -H 'X-KMD-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
+      "http://$kmd_ep/v1/wallets" >/dev/null 2>&1; then
+    fail "AlgoKit $name: KMD RPC failed at $kmd_ep"; return 1
+  fi
+  indexer_ep=$(endpoint indexer) || { fail "AlgoKit $name: Indexer endpoint missing"; return 1; }
+  if ! local_curl -fsS --connect-timeout 2 --max-time 6 "http://$indexer_ep/health" >/dev/null 2>&1; then
+    fail "AlgoKit $name: Indexer /health failed at $indexer_ep"; return 1
+  fi
+  info "AlgoKit $name: healthy (algod, KMD, indexer and goal)"
+}
+chain_health() {
+  local selector="${1:---all}" name bad=0 count=0 strict="${2:-0}"
+  if [[ "$selector" == --all ]]; then
+    while IFS= read -r name; do
+      [[ -n "$name" ]] || continue
+      ((count+=1))
+      # Compose exec can consume stdin even with -T. Reserve the loop input
+      # for discovery so a probe cannot swallow the remaining chain names.
+      chain_health_one "$name" "$strict" </dev/null || bad=1
+    done < <(chain_names)
+    (( count )) || warn 'No AlgoKit LocalNet chains discovered.'
+    (( bad == 0 ))
+  else chain_health_one "$selector" 1; fi
+}
+chain_wait() {
+  local name="${1:-}" limit="${2-180}" deadline remaining output last_error=''
+  [[ $# -ge 1 && $# -le 2 && "$limit" =~ ^[1-9][0-9]{0,3}$ ]] ||
+    { usage 'Usage: chain wait NAME [SECONDS] (1–9999 seconds)'; return 2; }
+  need timeout || return 1
+  prepare_chain "$name" || return $?
+  check_identity || return $?
+  deadline=$((SECONDS + limit))
+  info "Waiting up to ${limit}s for AlgoKit '$name' RPCs"
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    if output=$(timeout --kill-after=2 "$remaining" bash "${BASH_SOURCE[0]}" chain health "$name" 2>&1); then
+      say "$output"
+      return 0
+    fi
+    [[ -z "$output" ]] || last_error="$output"
+    remaining=$((deadline - SECONDS))
+    if (( remaining > 1 )); then sleep 2
+    elif (( remaining == 1 )); then sleep 1; fi
+  done
+  [[ -z "$last_error" ]] || say "$last_error" >&2
+  fail "Timed out waiting for '$name'. Inspect it with 'whctl chain status $name' or 'whctl chain logs $name'."
+  return 124
+}
+chain_genesis() {
+  local name ep hash output bad=0 count=0
+  declare -A seen=()
+  say '=== Wormhole / AlgoKit genesis hashes ==='
+  if cluster_running && exists 'pod/algorand-0'; then
+    output=$(ns exec pod/algorand-0 -c algorand-algod -- goal node status 2>/dev/null) || output=''
+    hash=$(printf '%s\n' "$output" | sed -nE 's/^[[:space:]]*Genesis hash:[[:space:]]*([^[:space:]]+).*/\1/p' | head -1)
+    if [[ -n "$hash" ]]; then
+      printf '%-20s %s\n' wormhole-upstream "$hash"
+      seen["$hash"]=wormhole-upstream; ((count+=1))
+    else
+      warn 'Wormhole upstream genesis hash unavailable from goal status'
+    fi
+  fi
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    if ! prepare_chain "$name" || ! check_identity; then bad=1; continue; fi
+    ep=$(endpoint algod 2>/dev/null) || continue
+    output=$(local_curl -fsS --connect-timeout 2 --max-time 6 \
+      -H 'X-Algo-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
+      "http://$ep/versions" 2>/dev/null) || { warn "$name: /versions unavailable"; bad=1; continue; }
+    hash=$(printf '%s' "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("genesis_hash_b64", ""))' 2>/dev/null) || hash=''
+    [[ -n "$hash" ]] || { warn "$name: genesis hash unavailable"; bad=1; continue; }
+    printf '%-20s %s\n' "$name" "$hash"
+    if [[ -n "${seen[$hash]:-}" ]]; then warn "DUPLICATE genesis: $name and ${seen[$hash]}"; bad=1; fi
+    seen["$hash"]="$name"; ((count+=1))
+  done < <(chain_names)
+  (( count >= 2 )) || warn 'Fewer than two running AlgoKit chains with readable genesis hashes.'
+  (( bad == 0 ))
+}
+
+chain_logs() {
+  local name="${1:-}" lines="${2:-100}"
+  [[ $# -ge 1 && $# -le 2 && "$lines" =~ ^[0-9]{1,6}$ ]] || { usage 'Usage: chain logs NAME [LINES]'; return 2; }
+  prepare_chain "$name" && check_identity || return 1
+  compose logs --tail="$lines"
+}
+
+# These opt-in smoke tests submit transactions to local devnets.
+chain_smoke() {
+  [[ $# -eq 1 ]] || { usage 'Usage: chain smoke NAME'; return 2; }
+  prepare_chain "$1" && check_identity && need timeout || return 1
+  local ep genesis route service accounts account receipt txid response
+  ep=$(endpoint algod) || { fail "Algod endpoint unavailable for '$1'"; return 1; }
+  genesis=$(local_curl -fsS --max-time 5 "http://$ep/genesis") || return 1
+  python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("devmode") is not True)' <<< "$genesis" ||
+    { fail 'Algorand smoke test requires a DevMode network'; return 1; }
+  route=$(service_for_kind algod) || return 1
+  service="${route%%$'\t'*}"
+  accounts=$(compose exec -T "$service" goal account list </dev/null) || return 1
+  account=$(awk 'length($2) == 58 && $2 ~ /^[A-Z2-7]+$/ && $4 > 100000 {print $2; exit}' <<< "$accounts")
+  [[ -n "$account" ]] || { fail 'No funded development wallet account found'; return 1; }
+  info "Submitting a 1 microALGO self-payment on '$1'"
+  receipt=$(timeout 30 docker compose --project-directory "$CHAIN_DIR" -f "$CHAIN_FILE" -p "$CHAIN_PROJECT" \
+    exec -T "$service" goal clerk send -f "$account" -t "$account" -a 1 -n "whctl smoke $(date +%s%N)" </dev/null) || return 1
+  txid=$(sed -nE 's/^Transaction ([A-Z2-7]{52}) committed in round [0-9]+$/\1/p' <<< "$receipt")
+  [[ -n "$txid" ]] || { fail "Could not read transaction ID from goal output: $receipt"; return 1; }
+  response=$(local_curl -fsS --max-time 5 \
+    -H 'X-Algo-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
+    "http://$ep/v2/transactions/pending/$txid") || return 1
+  python3 -c '
+import json, sys
+tx = json.load(sys.stdin)
+round_number = tx.get("confirmed-round", 0)
+if round_number <= 0:
+    sys.exit("Payment was not confirmed")
+print(f"[INFO] Algorand payment {sys.argv[1]} confirmed in round {round_number}")
+' "$txid" <<< "$response"
+}
+
+wormhole_smoke() {
+  [[ $# -eq 0 ]] || { usage 'Usage: smoke wormhole'; return 2; }
+  require_cluster && sts_ready eth-devnet && sts_ready guardian || return 1
+  ns exec -i eth-devnet-0 -c anvil -- node - <<'JS'
+const { randomBytes } = require('node:crypto');
+const core = '0xC89Ce4735882C9F0f0FE26686c53074E09B0D550';
+const word = n => BigInt(n).toString(16).padStart(64, '0');
+const hex = text => '0x' + Buffer.from(text).toString('hex');
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function rpc(method, ...params) {
+  const response = await fetch('http://127.0.0.1:8545', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    signal: AbortSignal.timeout(5000),
+  });
+  const { result, error } = await response.json();
+  if (error) throw new Error(method + ': ' + error.message);
+  return result;
+}
+
+async function poll(description, check) {
+  const end = Date.now() + 30_000;
+  do {
+    const result = await check();
+    if (result) return result;
+    await sleep(1000);
+  } while (Date.now() < end);
+  throw new Error('Timed out waiting for ' + description);
+}
+
+async function main() {
+  if (BigInt(await rpc('eth_chainId')) !== 1337n || await rpc('eth_getCode', core, 'latest') === '0x')
+    throw new Error('Expected the Wormhole Core contract on the local EVM devnet (chain 1337)');
+
+  const [from] = await rpc('eth_accounts');
+  if (!from) throw new Error('No unlocked EVM development account');
+  const payload = randomBytes(16).toString('hex');
+  const selector = (await rpc('web3_sha3', hex('publishMessage(uint32,bytes,uint8)'))).slice(0, 10);
+  const feeSelector = (await rpc('web3_sha3', hex('messageFee()'))).slice(0, 10);
+  const value = '0x' + BigInt(await rpc('eth_call', { to: core, data: feeSelector }, 'latest')).toString(16);
+  const data = selector + word(0) + word(96) + word(200) + word(16) + payload.padEnd(64, '0');
+  console.log('[INFO] Publishing a Wormhole Core test message on the EVM devnet');
+  const tx = await rpc('eth_sendTransaction', { from, to: core, data, value });
+  const receipt = await poll('EVM receipt ' + tx, () => rpc('eth_getTransactionReceipt', tx));
+  if (receipt.status !== '0x1') throw new Error('Wormhole publish reverted: ' + tx);
+  const topic = await rpc('web3_sha3', hex('LogMessagePublished(address,uint64,uint32,bytes,uint8)'));
+  const event = receipt.logs.find(log => log.address.toLowerCase() === core.toLowerCase() && log.topics[0] === topic);
+  if (!event) throw new Error('Wormhole publication event missing: ' + tx);
+  const id = '2/' + event.topics[1].slice(2) + '/' + BigInt(event.data.slice(0, 66));
+  const vaa = await poll('Guardian VAA ' + id, async () => {
+    const response = await fetch('http://guardian:7071/v1/signed_vaa/' + id, { signal: AbortSignal.timeout(5000) });
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error('Guardian API returned HTTP ' + response.status);
+    return Buffer.from((await response.json()).vaaBytes, 'base64').toString('hex');
+  });
+  if (!vaa.endsWith(payload)) throw new Error('VAA payload differs from the published message');
+  const verify = (await rpc('web3_sha3', hex('parseAndVerifyVM(bytes)'))).slice(0, 10);
+  const calldata = verify + word(32) + word(vaa.length / 2) + vaa.padEnd(Math.ceil(vaa.length / 64) * 64, '0');
+  const verified = await rpc('eth_call', { to: core, data: calldata }, 'latest');
+  if (BigInt('0x' + verified.slice(66, 130)) !== 1n) throw new Error('Core contract rejected the signed VAA');
+  console.log('[INFO] Wormhole publication ' + tx + ' produced a verified Guardian VAA: ' + id);
+}
+
+main().catch(error => { console.error('[ERROR] ' + error.message); process.exitCode = 1; });
+JS
+}
+
+# --- Wormhole and Tilt lifecycle ---
+cluster_start() {
+  need minikube || return 1
+  if cluster_running; then info "Minikube '$PROFILE' already running"; return 0; fi
+  need docker || return 1
+  docker info >/dev/null 2>&1 || { fail 'Docker daemon unavailable'; return 1; }
+  minikube start -p "$PROFILE" --driver=docker --cpus="$CPUS" --memory="$MEMORY" --disk-size="$DISK"
+}
+check_tilt_context() {
+  local ctx
+  need kubectl || return 1
+  ctx=$(kubectl config current-context) || {
+    fail "Set the kubectl context for Tilt with 'kubectl config use-context $PROFILE'."
+    return 1
+  }
+  [[ "$ctx" == "$PROFILE" ]] || fail "Tilt requires kubectl context '$PROFILE'. Current context is '$ctx'. Run 'kubectl config use-context $PROFILE'."
+}
+require_tilt_devnet() {
+  [[ -f "$REPO/Tiltfile" ]] || {
+    fail "Wormhole Tiltfile not found at '$REPO/Tiltfile'. Set WHCTL_REPO to the path of your Wormhole checkout."
+    return 1
+  }
+  require_cluster && need tilt && check_tilt_context
+}
+ensure_tilt_registry() {
+  local runtime host current discovery
+  runtime=$(k get node "$PROFILE" -o 'jsonpath={.status.nodeInfo.containerRuntimeVersion}') || return 1
+  [[ "$runtime" == containerd://* ]] || return 0
+  # The Docker driver publishes Minikube's node port for the registry addon.
+  host=$(docker port "$PROFILE" 5000/tcp 2>/dev/null) || return 0
+  [[ "$host" =~ ^127\.0\.0\.1:[1-9][0-9]{0,4}$ ]] || return 0
+  current=$(k -n kube-public get configmap local-registry-hosting --ignore-not-found \
+    -o 'jsonpath={.metadata.labels.whctl-managed}{"|"}{.data.localRegistryHosting\.v1}') || return 1
+  if [[ -n "$current" && "$current" != true\|* ]]; then return 0; fi
+
+  need curl || return 1
+  if ! local_curl -fsS --max-time 2 "http://$host/v2/" >/dev/null 2>&1; then
+    info "Enabling the Minikube registry for Tilt"
+    minikube -p "$PROFILE" addons enable registry || return 1
+    k -n kube-system rollout status daemonset/registry-proxy --timeout=90s || return 1
+    local_curl -fsS --retry 5 --retry-connrefused --max-time 3 "http://$host/v2/" >/dev/null ||
+      fail "Minikube registry did not respond at $host" || return 1
+  fi
+
+  printf -v discovery 'host: "%s"\nhostFromContainerRuntime: "127.0.0.1:5000"' "$host"
+  if [[ "$current" != "true|$discovery" ]]; then
+    k -n kube-public apply -f - <<EOF || return 1
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: local-registry-hosting
+  labels:
+    whctl-managed: "true"
+data:
+  localRegistryHosting.v1: |-
+    host: "$host"
+    hostFromContainerRuntime: "127.0.0.1:5000"
+EOF
+  fi
+  info "Tilt will push images to the Minikube registry at $host"
+}
+proc_start() {
+  local pid="$1" stat
+  [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/stat" ]] || return 1
+  stat=$(cat "/proc/$pid/stat") || return 1
+  stat="${stat##*) }"
+  set -- $stat
+  printf '%s\n' "${20:-}"
+}
+tilt_owned_pid() {
+  local pid start current args
+  [[ -f "$STATE/tilt.pid" ]] || return 1
+  IFS=$'\t' read -r pid start < "$STATE/tilt.pid" || return 1
+  [[ "$pid" =~ ^[0-9]+$ && -n "$start" ]] || return 1
+  current=$(proc_start "$pid") || return 1
+  [[ "$current" == "$start" ]] || return 1
+  args=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
+  [[ "$args" == *'tilt up'* ]] || return 1
+  printf '%s\n' "$pid"
+}
+external_tilt_detected() {
+  # A manual Tilt instance must never be silently adopted or killed.
+  if have ss && ss -ltn 2>/dev/null | grep -Eq '(^|[[:space:]])(127\.0\.0\.1:|\*:|0\.0\.0\.0:)10350[[:space:]]'; then return 0; fi
+  if have pgrep && pgrep -af '(^|/|[[:space:]])tilt up' >/dev/null 2>&1; then return 0; fi
+  return 1
+}
+stop_owned_tilt() {
+  local pid i
+  pid=$(tilt_owned_pid || true)
+  if [[ -n "$pid" ]]; then
+    info "Stopping whctl-managed Tilt PID $pid (NOT tilt down)"
+    if ! kill "$pid" 2>/dev/null && tilt_owned_pid >/dev/null; then
+      fail "Could not stop Tilt PID $pid"; return 1
+    fi
+    for ((i=0;i<30;i++)); do
+      tilt_owned_pid >/dev/null || break
+      sleep 1
+    done
+    if tilt_owned_pid >/dev/null; then
+      fail "Tilt PID $pid is still running"; return 1
+    fi
+  fi
+  rm -f -- "$STATE/tilt.pid"
+}
+devnet_up() {
+  local foreground=0 pid start
+  local args=(--algorand --num=1)
+  if [[ "${1:-}" == --foreground ]]; then foreground=1; shift; fi
+  if [[ "${1:-}" == -- ]]; then
+    shift
+    (( $# )) || { usage 'Missing Tilt arguments after --'; return 2; }
+    args=("$@")
+  elif (( $# )); then usage 'Usage: devnet-up [--foreground] [-- TILT_ARGS...]'; return 2; fi
+  require_tilt_devnet || return 1
+  pid=$(tilt_owned_pid || true)
+  [[ -z "$pid" ]] || { info "whctl-managed Tilt already running (PID $pid)"; return 0; }
+  if external_tilt_detected; then
+    warn 'Another Tilt instance appears active; not starting a second instance.'
+    warn 'Use its existing Tilt UI or stop that instance manually.'
+    return 3
+  fi
+  ensure_tilt_registry || return 1
+  if (( foreground )); then
+    cd -- "$REPO" || return 1
+    exec tilt up -- "${args[@]}"
+  fi
+  init_state || return 1
+  (
+    cd -- "$REPO" || exit 1
+    # The background process must release the chain lock inherited during reset all.
+    nohup tilt up -- "${args[@]}" > "$STATE/tilt.log" 2>&1 < /dev/null 9>&- &
+    pid=$!
+    start=$(proc_start "$pid") || start=''
+    [[ -n "$start" ]] || exit 1
+    printf '%s\t%s\n' "$pid" "$start" > "$STATE/tilt.pid"
+  ) || return 1
+  sleep 2
+  pid=$(tilt_owned_pid || true)
+  [[ -n "$pid" ]] || { tail -15 "$STATE/tilt.log" >&2 || true; fail 'Tilt exited immediately'; return 1; }
+  info "Tilt started in background (PID $pid; log=$STATE/tilt.log)"
+}
+devnet_stop() {
+  [[ $# -eq 0 ]] || { usage 'Usage: devnet-stop'; return 2; }
+  init_state || return 1
+  if [[ -n "$(tilt_owned_pid || true)" ]]; then stop_owned_tilt
+  else warn 'No whctl-owned Tilt process; external Tilt is not touched.'; fi
+}
+devnet_down() {
+  [[ $# -eq 1 && "$1" == --yes ]] || { usage 'DANGEROUS: devnet-down --yes may remove K8s resources; back up first'; return 2; }
+  require_tilt_devnet || return 1
+  stop_owned_tilt || return 1
+  if external_tilt_detected; then fail 'External Tilt is active; stop it before running devnet-down'; return 1; fi
+  ( cd -- "$REPO" && tilt down )
+}
+start() {
+  local all=0 guardian
+  if [[ $# -eq 1 && "$1" == --all ]]; then all=1
+  elif (( $# )); then usage 'Usage: start [--all]'; return 2; fi
+  cluster_start || return 1
+  guardian=$(ns get statefulset/guardian --ignore-not-found -o name) || return 1
+  if [[ -n "$guardian" ]]; then info 'Existing Wormhole deployment preserved; no Tilt reconciliation.'
+  elif [[ -f "$REPO/Tiltfile" ]] && have tilt; then devnet_up || return 1
+  else warn 'Minikube started, Wormhole not deployed; run devnet-up when ready.'; fi
+  if (( all )); then chain_each start --all; fi
+}
+stop() {
+  local all=0
+  if [[ $# -eq 1 && "$1" == --all ]]; then all=1
+  elif (( $# )); then usage 'Usage: stop [--all]'; return 2; fi
+  if (( all )); then chain_each stop --all || return 1; fi
+  need minikube || return 1
+  stop_owned_tilt || return 1
+  if cluster_running; then
+    if external_tilt_detected; then warn 'External Tilt may still be running; stop it manually if necessary.'; fi
+    info 'Stopping Minikube without deleting profile or PVCs.'
+    minikube -p "$PROFILE" stop
+  else info 'Minikube already stopped.'; fi
+}
+restart() {
+  if [[ $# -eq 0 ]]; then stop && start
+  elif [[ $# -eq 1 && "$1" == --all ]]; then stop --all && start --all
+  else usage 'Usage: restart [--all]'; return 2; fi
+}
+
+wormhole_destroy() {
+  local action="$1"
+  need minikube || return 1
+  if [[ "$action" == reset ]]; then
+    need tilt && need kubectl && need docker && [[ -f "$REPO/Tiltfile" ]] || { fail 'Reset requires Tilt, kubectl, Docker and the Wormhole Tiltfile'; return 1; }
+    docker info >/dev/null 2>&1 || { fail 'Docker daemon unavailable'; return 1; }
+  fi
+  stop_owned_tilt || return 1
+  if external_tilt_detected; then fail 'Tilt still active; stop it manually before destructive operations'; return 1; fi
+  warn "Deleting entire Minikube profile '$PROFILE' and its local Kubernetes data"
+  minikube delete -p "$PROFILE" || return 1
+  rm -f -- "$STATE/tilt.pid" "$STATE/tilt.log" || return 1
+  if [[ "$action" == reset ]]; then
+    cluster_start && devnet_up || return 1
+  fi
+}
+
+# --- Wormhole readiness and RPC probes ---
+# --- Readiness + active RPC probes; no persistent port-forward command. ---
+sts_ready() {
+  local name="$1" result replicas ready
+  result=$(ns get "statefulset/$name" --ignore-not-found \
+    -o 'jsonpath={.spec.replicas}{"|"}{.status.readyReplicas}') || return 1
+  [[ -n "$result" ]] || { warn "Wormhole $name: not deployed"; return 2; }
+  IFS='|' read -r replicas ready <<< "$result"
+  [[ -n "$replicas" ]] || replicas=1
+  [[ -n "$ready" ]] || ready=0
+  if [[ "$replicas" == 0 ]]; then warn "Wormhole $name: stopped"; return 2; fi
+  [[ "$ready" == "$replicas" ]] || { fail "Wormhole $name: $ready/$replicas ready"; return 1; }
+  info "Wormhole $name: $ready/$replicas ready"
+}
+probe_k8s_rpc() (
+  local svc="$1" remote="$2" kind="$3" log pid port='' i response
+  need curl || exit 1
+  log=$(mktemp) || exit 1
+  pid=''
+  trap 'if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -f -- "$log"' EXIT
+  if have kubectl; then
+    kubectl --context="$PROFILE" -n "$NAMESPACE" port-forward --address 127.0.0.1 "svc/$svc" ":$remote" > "$log" 2>&1 &
+  else
+    minikube -p "$PROFILE" kubectl -- -n "$NAMESPACE" port-forward --address 127.0.0.1 "svc/$svc" ":$remote" > "$log" 2>&1 &
+  fi
+  pid=$!
+  for ((i=0;i<60;i++)); do
+    port=$(sed -n 's/.*Forwarding from 127\.0\.0\.1:\([0-9][0-9]*\) ->.*/\1/p' "$log" | head -1)
+    [[ -z "$port" ]] || break
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.15
+  done
+  [[ -n "$port" ]] || { warn "Wormhole $svc:$remote port-forward probe unavailable"; cat -- "$log" >&2; exit 1; }
+  if [[ "$kind" == eth ]]; then
+    response=$(local_curl -fsS --connect-timeout 2 --max-time 6 -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
+      "http://127.0.0.1:$port" 2>/dev/null) || exit 1
+    python3 -c '
+import json, re, sys
+try:
+    response = json.load(sys.stdin)
+    valid = (response.get("jsonrpc") == "2.0" and response.get("id") == 1
+             and "error" not in response and re.fullmatch(r"0x[0-9a-fA-F]+", response.get("result", "")))
+except (ValueError, TypeError, AttributeError):
+    valid = False
+sys.exit(0 if valid else 1)
+' <<< "$response" || { fail "Wormhole $svc:$remote returned an invalid block number response"; exit 1; }
+  else
+    local_curl -fsS --connect-timeout 2 --max-time 6 "http://127.0.0.1:$port/health" >/dev/null || exit 1
+  fi
+  info "Wormhole $svc:$remote RPC OK"
+)
+
+# --- Status, health, and diagnostics ---
+health() {
+  local strict=0 name bad=0
+  if [[ $# -eq 1 && "$1" == --strict ]]; then strict=1
+  elif [[ $# -eq 1 && "$1" == all ]]; then strict=1
+  elif (( $# )); then usage 'Usage: health [all|--strict]'; return 2; fi
+  say '=== Wormhole / Minikube ==='
+  if cluster_running; then
+    for name in algorand eth-devnet guardian spy; do
+      sts_ready "$name" || { bad=1; continue; }
+      case "$name" in
+        algorand) probe_k8s_rpc "$name" 4001 algo || bad=1;;
+        eth-devnet) probe_k8s_rpc "$name" 8545 eth || bad=1;;
+      esac
+    done
+  else
+    warn 'Wormhole Minikube stopped (skipped)'
+    (( strict == 0 )) || bad=1
+  fi
+  say '=== AlgoKit LocalNet ==='
+  chain_health --all "$strict" || bad=1
+  warn 'Health checks do not verify cross-chain VAA/Token Bridge transfers.'
+  (( bad == 0 )) && info 'All running, discoverable components passed health checks.'
+  (( bad == 0 ))
+}
+network() {
+  say '=== Minikube ==='
+  if cluster_running; then
+    minikube -p "$PROFILE" ip 2>/dev/null || true
+    ns get services -o wide || return 1
+  else warn 'Minikube stopped'; fi
+  say '=== AlgoKit localhost endpoints ==='
+  local result=0
+  ports || result=$?
+  warn 'Docker Host loopback is not automatically reachable from other containers.'
+  return "$result"
+}
+status() {
+  say '=== Wormhole Minikube ==='
+  if cluster_running; then
+    minikube -p "$PROFILE" status || true
+    ns get statefulsets,pods,services -o wide || return 1
+  else warn 'Minikube stopped'; fi
+  say '=== AlgoKit LocalNet ==='
+  chain_list
+}
+dashboard() {
+  [[ $# -eq 0 ]] || { usage 'Usage: dashboard'; return 2; }
+  say '============================================================'
+  say " whctl $VERSION | $(date '+%Y-%m-%d %H:%M:%S %Z')"
+  say '============================================================'
+  if have df; then
+    say '=== Host disk ==='
+    df -h / | tail -1
+  fi
+  say '=== Wormhole workloads ==='
+  if cluster_running; then
+    ns get statefulsets -o custom-columns='NAME:.metadata.name,DESIRED:.spec.replicas,READY:.status.readyReplicas' || true
+    say '=== Wormhole Pods ==='
+    ns get pods -o wide || true
+  else warn 'Minikube stopped'; fi
+  say '=== AlgoKit LocalNets ==='
+  chain_list
+  say '=== AlgoKit Host Ports ==='
+  ports
+  say '=== Docker disk ==='
+  if have docker && docker info >/dev/null 2>&1; then docker system df || true; fi
+  warn 'Dashboard is a snapshot; use whctl health for active RPC checks.'
+}
+doctor() {
+  local cmd bad=0
+  say "whctl $VERSION | Profile=$PROFILE | Namespace=$NAMESPACE"
+  say "Wormhole repo: $REPO"
+  say "AlgoKit configs: $ALGOKIT_HOME"
+  for cmd in bash git docker minikube kubectl tilt algokit curl python3 flock; do
+    if have "$cmd"; then printf 'OK      %-10s %s\n' "$cmd" "$(command -v "$cmd")"
+    else printf 'MISSING %-10s\n' "$cmd"; case "$cmd" in docker|minikube|python3|curl) bad=1;; esac; fi
+  done
+  if have docker; then
+    docker info >/dev/null 2>&1 && info 'Docker daemon reachable' || { warn 'Docker daemon unavailable'; bad=1; }
+    docker compose version 2>/dev/null || { warn 'Docker Compose v2 missing'; bad=1; }
+  fi
+  [[ -f "$REPO/Tiltfile" ]] && info 'Wormhole Tiltfile found' || warn 'Wormhole Tiltfile not found'
+  cluster_running && info 'Minikube running' || warn 'Minikube stopped'
+  [[ -d "$ALGOKIT_HOME" ]] && info 'AlgoKit config directory found' || warn 'No AlgoKit LocalNet configs found'
+  df -h / 2>/dev/null | tail -1 || true
+  (( bad == 0 ))
+}
+logs() {
+  local name="${1:-}" lines="${2:-100}"
+  [[ $# -ge 1 && $# -le 2 && "$lines" =~ ^[0-9]{1,6}$ ]] || { usage 'Usage: logs NAME [LINES]'; return 2; }
+  case "$name" in
+    algorand|guardian|spy|eth-devnet)
+      require_cluster && ns logs "statefulset/$name" --all-containers=true --tail="$lines" --prefix=true;;
+    *) chain_logs "$name" "$lines";;
+  esac
+}
+describe() {
+  [[ $# -eq 1 ]] || { usage 'Usage: describe NAME'; return 2; }
+  case "$1" in
+    algorand|guardian|spy|eth-devnet)
+      require_cluster || return 1
+      ns describe "statefulset/$1" || return 1
+      ns describe "pod/$1-0" 2>/dev/null || true;;
+    *) chain_status "$1";;
+  esac
+}
+diagnostics() {
+  [[ $# -le 1 ]] || { usage 'Usage: diagnostics [DIRECTORY]'; return 2; }
+  local dir="${1:-$STATE/diagnostics-$(date +%Y%m%d-%H%M%S)}"
+  mkdir -p -m 700 -- "$dir" || return 1
+  df -h / > "$dir/disk.txt" 2>&1 || true
+  docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' > "$dir/docker.txt" 2>&1 || true
+  chain_list > "$dir/algokit.txt" 2>&1 || true
+  if cluster_running; then
+    ns get statefulsets,pods,services,pvc -o wide > "$dir/wormhole.txt" 2>&1 || true
+    ns get events --sort-by=.metadata.creationTimestamp > "$dir/events.txt" 2>&1 || true
+    minikube -p "$PROFILE" status > "$dir/minikube.txt" 2>&1 || true
+  fi
+  if have git && [[ -d "$REPO/.git" ]]; then git -C "$REPO" rev-parse HEAD > "$dir/commit.txt" 2>/dev/null || true; fi
+  info "Diagnostics: $dir (review before sharing; NOT a blockchain backup)"
+}
+
+# --- Installation and bootstrap ---
+install_self() {
+  [[ $# -eq 0 ]] || { usage 'Usage: install'; return 2; }
+  need install || return 1
+  local dir="$HOME/.local/bin" source
+  local target="$dir/whctl"
+  source=$(readlink -f -- "${BASH_SOURCE[0]}") || return 1
+  mkdir -p -m 700 -- "$dir" || return 1
+  if [[ "$source" != "$(readlink -f -- "$target" 2>/dev/null || true)" ]]; then
+    install -m 755 -- "$source" "$target" || return 1
+  fi
+  info "Installed: $target"
+  say 'If needed: export PATH="$HOME/.local/bin:$PATH"'
+}
+bootstrap() {
+  local do_install=0 remote confirm
+  if [[ $# -eq 1 && "$1" == --install ]]; then do_install=1
+  elif (( $# )); then usage 'Usage: bootstrap [--install]'; return 2; fi
+  if (( do_install )); then
+    say 'WARNING: upstream dev-setup.sh may change system packages and Docker permissions.'
+    read -r -p 'Type INSTALL to allow upstream setup: ' confirm || return 1
+    [[ "$confirm" == INSTALL ]] || { warn 'Cancelled'; return 2; }
+    if ! have git || ! have curl; then
+      need apt-get || return 1
+      if (( EUID == 0 )); then apt-get update && apt-get install -y git curl ca-certificates || return 1
+      else need sudo || return 1; sudo apt-get update && sudo apt-get install -y git curl ca-certificates || return 1; fi
+    fi
+  fi
+  need git || return 1
+  if [[ -e "$REPO" ]]; then
+    [[ -d "$REPO/.git" ]] || { fail "Not a Git checkout: $REPO"; return 1; }
+    remote=$(git -C "$REPO" remote get-url origin 2>/dev/null || true)
+    case "$remote" in
+      https://github.com/wormhole-foundation/wormhole|https://github.com/wormhole-foundation/wormhole.git|git@github.com:wormhole-foundation/wormhole.git)
+        info "Preserving existing repository: $REPO";;
+      *) fail "Unexpected Git origin '$remote'; refusing upstream setup"; return 3;;
+    esac
+  else
+    mkdir -p -- "$(dirname "$REPO")" || return 1
+    git clone https://github.com/wormhole-foundation/wormhole.git "$REPO" || return 1
+  fi
+  if (( do_install )); then
+    [[ -f "$REPO/scripts/dev-setup.sh" ]] || { fail 'Official dev-setup.sh missing'; return 1; }
+    ( cd -- "$REPO" && bash scripts/dev-setup.sh ) || return 1
+    warn 'Reconnect SSH if Docker group or PATH changed.'
+  fi
+}
+
+# --- Help and command dispatch ---
+help() {
+  (( $# <= 1 )) || { usage 'Usage: whctl help [all]'; return 2; }
+  if (( $# == 1 )); then
+    [[ "$1" == all ]] || { usage 'Usage: whctl help [all]'; return 2; }
+  fi
+  cat <<'HELP'
+whctl 1.0.1 — Wormhole + AlgoKit Algorand LocalNets
+
+QUICK START
+  whctl chain create alpha        Create and start a new Algorand chain
+  whctl chain create beta         Create another chain (automatic ports)
+  whctl chain list                List AlgoKit chains
+  whctl ports [NAME]              Show current RPC endpoints
+  whctl dashboard                 Overview of Wormhole and all chains
+  whctl health all                Health check everything
+
+ALGORAND
+  chain create NAME [--no-start]  New named LocalNet, separate genesis
+  chain list | status [NAME]      List chains / show status
+  chain start|stop NAME|--all     Start/stop without deleting data
+  chain restart NAME              Restart an existing chain
+  chain health [NAME|--all]       Check algod, KMD, Indexer and node
+  chain wait NAME [SECONDS]       Wait for RPC readiness (default 180s)
+  chain smoke NAME                Submit and confirm a devnet self-payment
+  chain logs NAME [LINES]         Show chain logs
+
+WORMHOLE
+  start | stop | restart [--all]  Minikube; --all includes AlgoKit chains
+  devnet-up [--foreground]        Start Tilt (Algorand + 1 Guardian)
+  devnet-stop                     Stop whctl-owned Tilt only
+  status | dashboard | health all | doctor
+  smoke wormhole                  Publish a devnet message and verify its signed VAA
+
+RESET / DELETE (irreversible; --yes required)
+  reset wormhole|algorand|all --yes   Clear data and restart
+  delete wormhole|algorand|all --yes  Remove environments
+  chain reset NAME|--all --yes        Clear LocalNet data and restart
+  chain delete NAME|--all --yes       Remove LocalNet and config
+
+OTHER
+  ports | install | version | help [all]
+  whctl help all                 Show advanced commands and examples
+
+New chain ports are Docker-assigned on 127.0.0.1, not fixed 4001/4002.
+Existing Wormhole Algorand is separate and never overwritten.
+Devnet only: creating chains does NOT add Guardian watchers/bridges.
+HELP
+  if [[ "${1:-}" == all ]]; then
+    cat <<'ADVANCED'
+
+ADVANCED COMMANDS
+  chain preflight NAME           Check Compose/project safety
+  chain info NAME                goal node status
+  chain partkeys NAME            goal account listpartkeys
+  chain genesis                  Compare readable genesis hashes
+  network | verify-network       Show endpoints / check health
+  pods | services | events | watch
+  logs NAME [LINES] | describe NAME
+  diagnostics [DIRECTORY]        Metadata snapshot (not a ledger backup)
+  bootstrap [--install]          Clone Wormhole; optional upstream setup
+  devnet-down --yes              DANGEROUS: may delete K8s resources
+  devnet-up --foreground -- TILT_ARGS...
+  WHCTL_PROFILE, WHCTL_NAMESPACE, WHCTL_REPO, WHCTL_STATE,
+  WHCTL_ALGOKIT_HOME, WHCTL_CPUS, WHCTL_MEMORY, WHCTL_DISK
+
+EXAMPLES
+  whctl chain create alpha
+  whctl chain create beta --no-start
+  whctl chain start beta
+  whctl chain health --all
+  whctl chain genesis
+  whctl chain reset alpha --yes
+  whctl reset all --yes
+  whctl delete all --yes
+  whctl devnet-up --foreground -- --algorand --num=1
+  bash whctl install             Install to ~/.local/bin/whctl
+
+NOTES
+  Stop/restart preserves existing containers and ledgers; reset/recreate may not.
+  Avoid mixing 'algokit localnet reset/start' with whctl-managed chains.
+  Docker-assigned ports can change on start/restart. Run 'whctl ports' for current endpoints.
+  'health' does not verify Guardian VAA or cross-chain token transfers.
+ADVANCED
+  fi
+}
+
+destructive_dispatch() {
+  local action="$1"; shift
+  [[ $# -eq 2 && "$2" == --yes ]] || { usage "Usage: $action wormhole|algorand|all --yes"; return 2; }
+  case "$1" in
+    wormhole) wormhole_destroy "$action";;
+    algorand) with_chain_lock chain_destroy_many "$action" --all;;
+    all) with_chain_lock chain_destroy_many "$action" --all 1;;
+    *) usage "Usage: $action wormhole|algorand|all --yes"; return 2;;
+  esac
+}
+
+chain_dispatch() {
+  local sub="${1:-}"; (( $# == 0 )) || shift
+  case "$sub" in
+    reset|delete)
+      [[ $# -eq 2 && "$2" == --yes ]] || { usage "Usage: chain $sub NAME|--all --yes"; return 2; }
+      with_chain_lock chain_destroy_many "$sub" "$1";;
+    create)
+      [[ $# -ge 1 && $# -le 2 ]] || { usage 'Usage: chain create NAME [--no-start]'; return 2; }
+      if (( $# == 2 )); then
+        [[ "$2" == --no-start ]] || { usage 'Usage: chain create NAME [--no-start]'; return 2; }
+        with_chain_lock chain_create_one "$1" 1
+      else
+        with_chain_lock chain_create_one "$1" 0
+      fi;;
+    list)
+      [[ $# -eq 0 ]] || { usage 'Usage: chain list'; return 2; }
+      chain_list;;
+    status) chain_status "$@";;
+    preflight) chain_preflight "$@";;
+    start|stop)
+      [[ $# -eq 1 ]] || { usage "Usage: chain $sub NAME|--all"; return 2; }
+      chain_each "$sub" "$1";;
+    restart)
+      [[ $# -eq 1 ]] || { usage 'Usage: chain restart NAME'; return 2; }
+      with_chain_lock chain_restart_one "$1";;
+    health)
+      [[ $# -le 1 ]] || { usage 'Usage: chain health [NAME|--all]'; return 2; }
+      chain_health "${1:---all}";;
+    wait) chain_wait "$@";;
+    smoke) chain_smoke "$@";;
+    info)
+      [[ $# -eq 1 ]] || { usage 'Usage: chain info NAME'; return 2; }
+      chain_goal "$1" status;;
+    partkeys)
+      [[ $# -eq 1 ]] || { usage 'Usage: chain partkeys NAME'; return 2; }
+      chain_goal "$1" partkeys;;
+    genesis)
+      [[ $# -eq 0 ]] || { usage 'Usage: chain genesis'; return 2; }
+      chain_genesis;;
+    logs) chain_logs "$@";;
+    *) usage 'Usage: chain reset|delete|create|list|status|preflight|start|stop|restart|health|wait|smoke|info|partkeys|genesis|logs'; return 2;;
+  esac
+}
+
+main() {
+  validate_env || return $?
+  local cmd="${1:-help}"
+  (( $# == 0 )) || shift
+  case "$cmd" in
+    version|--version|doctor|status|network|pods|services|events|watch)
+      [[ $# -eq 0 ]] || { usage "Usage: $cmd"; return 2; };;
+    verify-network)
+      [[ $# -eq 0 || ( $# -eq 1 && ( "$1" == all || "$1" == --strict ) ) ]] ||
+        { usage 'Usage: verify-network [all|--strict]'; return 2; };;
+  esac
+  case "$cmd" in
+    help|-h|--help) help "$@";;
+    version|--version) say "$VERSION";;
+    install) install_self "$@";;
+    doctor) doctor "$@";;
+    bootstrap) bootstrap "$@";;
+    start) start "$@";;
+    stop) stop "$@";;
+    restart) restart "$@";;
+    reset|delete) destructive_dispatch "$cmd" "$@";;
+    devnet-up) devnet_up "$@";;
+    devnet-stop) devnet_stop "$@";;
+    devnet-down) devnet_down "$@";;
+    status) status "$@";;
+    dashboard) dashboard "$@";;
+    health) health "$@";;
+    smoke)
+      [[ $# -ge 1 && "$1" == wormhole ]] || { usage 'Usage: smoke wormhole'; return 2; }
+      shift
+      wormhole_smoke "$@";;
+    network) network "$@";;
+    verify-network) network && health "$@";;
+    ports) ports "$@";;
+    chain) chain_dispatch "$@";;
+    pods) require_cluster && ns get pods -o wide;;
+    services) require_cluster && ns get services,endpoints -o wide;;
+    events) require_cluster && ns get events --sort-by=.metadata.creationTimestamp;;
+    watch) require_cluster && ns get pods -w;;
+    logs) logs "$@";;
+    describe) describe "$@";;
+    diagnostics) diagnostics "$@";;
+    *) usage "Unknown command: $cmd"; return 2;;
+  esac
+}
+
+main "$@"
