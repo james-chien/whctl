@@ -2,7 +2,7 @@
 
 ## Run the local checks
 
-Use a Linux environment with Bash, Python 3, curl, GNU coreutils, flock, and Node.js 22.18 or newer. From the project root, run:
+Use a Linux environment with Bash, Python 3, curl, GNU coreutils, flock, the `script` utility from util-linux, and Node.js 22.18 or newer. From the project root, run:
 
 ```sh
 bash -n whctl.sh

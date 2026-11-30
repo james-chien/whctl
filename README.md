@@ -9,7 +9,7 @@ A standalone Bash CLI for running a local Wormhole devnet on Minikube and managi
 | Run the CLI on Linux | Bash 4.3+, GNU coreutils, Python 3, curl, and flock |
 | Manage AlgoKit LocalNets | Docker Engine, Docker Compose v2, and AlgoKit for generating new configs |
 | Run Wormhole | Docker Engine, Minikube, kubectl, Tilt, and a Wormhole checkout. `bootstrap` also uses Git |
-| Develop and test whctl | Node.js 22.18+ |
+| Develop and test whctl | Node.js 22.18+ and the `script` utility from util-linux |
 
 Run `./whctl.sh doctor` to check the current host. For new LocalNets, the AlgoKit installation must expose its Python templates through the CLI's Python environment.
 
@@ -18,25 +18,25 @@ Run `./whctl.sh doctor` to check the current host. For new LocalNets, the AlgoKi
 `whctl.sh` contains the entire CLI. Copy it to any directory on a supported Linux host. If copying drops the executable bit, restore it with `chmod +x whctl.sh`.
 
 ```sh
-./whctl.sh help all
+./whctl.sh help
 ./whctl.sh install                 # Optional. Installs to ~/.local/bin/whctl
 ```
 
 ## Start an Algorand LocalNet
 
 ```sh
-./whctl.sh chain create dev
-./whctl.sh chain wait dev 180
+./whctl.sh create algorand dev
+./whctl.sh wait algorand dev
 ./whctl.sh ports dev
 ```
 
-Each named LocalNet gets a separate genesis and Docker-assigned loopback ports. Rerun `ports dev` after a restart to get the current endpoints. `chain wait` checks algod, KMD, Indexer, and the node. It returns exit code 124 on timeout.
+Each named LocalNet gets a separate genesis and Docker-assigned loopback ports. Rerun `ports dev` after a restart to get the current endpoints. `wait algorand dev` checks algod, KMD, Indexer, and the node. It returns exit code 124 on timeout.
 
 ```sh
-./whctl.sh chain list
-./whctl.sh chain logs dev 50
-./whctl.sh chain stop dev
-./whctl.sh chain start dev
+./whctl.sh status algorand
+./whctl.sh logs dev 50
+./whctl.sh stop algorand dev
+./whctl.sh start algorand dev
 ```
 
 ## Start the Wormhole devnet
@@ -45,9 +45,9 @@ If you need a checkout, `./whctl.sh bootstrap` clones Wormhole into the configur
 
 ```sh
 export WHCTL_REPO=/path/to/wormhole
-./whctl.sh start
-./whctl.sh status
-./whctl.sh health
+./whctl.sh start wormhole
+./whctl.sh status wormhole
+./whctl.sh health wormhole
 ```
 
 `start` starts the Minikube profile and launches Tilt in the background when it finds the Tiltfile and the Guardian workload is absent. Tilt uses the configured Minikube profile as its kubectl context. View build and deployment logs in the Tilt web UI at `http://localhost:10350/`.
@@ -79,14 +79,29 @@ From a Kubernetes pod, use the printed Docker IP for the LocalNet endpoint. Run 
 
 | Command | What it checks |
 | --- | --- |
-| `./whctl.sh status` | Minikube, Kubernetes workloads, and local Compose projects |
-| `./whctl.sh dashboard` | Workloads, published endpoints, and disk usage |
-| `./whctl.sh health` | Active Wormhole RPCs and running AlgoKit chains. Skips stopped Minikube and inactive LocalNets |
-| `./whctl.sh health all` | Strict checks. Also fails for stopped or uncreated discovered LocalNets |
+| `./whctl.sh status` | Snapshot of both environments. Add `wormhole` or `algorand` to focus on one |
+| `./whctl.sh health` | Probe both environments. Add `wormhole` or `algorand` to focus on one |
+| `./whctl.sh health --strict` | Probe both environments and fail if Wormhole or a discovered LocalNet is inactive |
+| `./whctl.sh health algorand NAME` | Probe one LocalNet and fail if it is inactive |
+| `./whctl.sh dashboard` | Show workloads, published endpoints, and disk usage in one view |
 | `./whctl.sh smoke wormhole` | Publishes a message on the local EVM devnet and verifies the Guardian's signed VAA against Wormhole Core |
-| `./whctl.sh chain smoke dev` | Submits a 1 microALGO self-payment and verifies its confirmed round through algod |
+| `./whctl.sh smoke algorand dev` | Submits a 1 microALGO self-payment and verifies its confirmed round through algod |
 
 Smoke tests spend devnet fees and write transactions. The Algorand test requires a funded DevMode wallet. The Wormhole test covers message publication and signing. Completing a cross-chain token transfer requires a separate test.
+
+The default `health` skips stopped Minikube and inactive LocalNets. An explicit `health wormhole` requires Minikube to be running. The older `health all` spelling still means `health --strict`.
+
+## Choose a lifecycle scope
+
+`start`, `stop`, and `restart` accept `wormhole`, `algorand`, or `all`, just like `reset` and `remove`. Add a name after `algorand` to manage one chain. Omit the scope for the original Wormhole-only behavior of `start`, `stop`, and `restart`.
+
+```sh
+./whctl.sh start algorand dev
+./whctl.sh stop all
+./whctl.sh restart wormhole
+```
+
+Use `help wormhole`, `help algorand`, or `help troubleshoot` for a focused command list. Existing `chain` commands and the older `--all` flag on `start`, `stop`, and `restart` still work.
 
 ## Configuration
 
@@ -100,17 +115,30 @@ Smoke tests spend devnet fees and write transactions. The Algorand test requires
 | `WHCTL_CPUS`, `WHCTL_MEMORY`, `WHCTL_DISK` | `8`, `8192` MiB, `50g` for new Minikube profiles |
 | `WHCTL_SHARED_NETWORK` | The Minikube profile name for new setups. An existing Minikube profile uses its current bridge. Set the variable to an empty value to skip shared networking on subsequent setup calls |
 
-Wormhole's Algorand workload and the AlgoKit LocalNets are separate environments. Use `chain stop NAME` to stop a LocalNet and keep ledger data. `reset`, `delete`, and `devnet-down` require `--yes` and can remove data or workloads. Run `./whctl.sh help all` for their scopes.
+Wormhole's Algorand workload and the AlgoKit LocalNets are separate environments. Use `stop algorand NAME` to stop a LocalNet and keep ledger data. `reset`, `remove`, and `devnet-down` show their scope and ask for confirmation before making changes. Enter `y` or `yes` to proceed. For automation, pass `--yes` explicitly. The same confirmation applies when `install` would replace an existing executable. `bootstrap --install` requires typing `INSTALL` in a terminal.
 
-### Start from scratch
+Write diagnostics to a new directory to preserve previous reports.
+
+### Reset or remove an environment
+
+| Goal | Command |
+| --- | --- |
+| Clear Wormhole devnet data and bring it back up | `./whctl.sh reset wormhole` |
+| Tear down Wormhole | `./whctl.sh remove wormhole` |
+| Clear one LocalNet's ledger and restart it using its existing configuration | `./whctl.sh reset algorand NAME` |
+| Delete one LocalNet and its configuration | `./whctl.sh remove algorand NAME` |
+
+Both top-level commands also accept `algorand` for all discovered AlgoKit LocalNets or `all` for Wormhole and those LocalNets. For a complete teardown, run:
 
 ```sh
-./whctl.sh clean --yes
+./whctl.sh remove all
 ```
 
 This deletes the configured Minikube profile, its Kubernetes workloads and registry data, and all discovered AlgoKit LocalNets under the configured config directory, including their containers, ledgers, and chain configs. It also removes unused Docker bridges labeled for this profile by whctl or Minikube. A bridge with attached containers is reported and kept.
 
-The Wormhole checkout, diagnostic reports, Docker images and build cache, and unrelated Docker resources stay available. Recreate your devnets with `./whctl.sh start` and `./whctl.sh chain create NAME`.
+The Wormhole checkout, diagnostic reports, Docker images and build cache, and unrelated Docker resources stay available. Recreate your devnets with `./whctl.sh start wormhole` and `./whctl.sh create algorand NAME`.
+
+Existing scripts can still use `delete`, `chain delete`, and `clean` with their original scope. For new scripts, use `remove`. The old `clean` command is equivalent to `remove all`.
 
 ## Development
 

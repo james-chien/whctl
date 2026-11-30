@@ -21,6 +21,19 @@ info() { printf '[INFO] %s\n' "$*"; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
 fail() { printf '[ERROR] %s\n' "$*" >&2; return 1; }
 usage() { printf '[ERROR] %s\n' "$*" >&2; return 2; }
+confirm_action() {
+  local description="$1" answer
+  shift
+  if [[ $# -eq 1 && "$1" == --yes ]]; then return 0; fi
+  [[ $# -eq 0 ]] || { usage 'Expected only the optional --yes flag'; return 2; }
+  [[ -t 0 ]] || { usage 'Confirmation requires a terminal. Pass --yes to confirm in automation.'; return 2; }
+  printf '%s\nContinue? [y/N] ' "$description" >&2
+  if ! IFS= read -r answer; then warn 'Cancelled'; return 2; fi
+  case "${answer,,}" in
+    y|yes) return 0;;
+    *) warn 'Cancelled'; return 2;;
+  esac
+}
 have() { command -v "$1" >/dev/null 2>&1; }
 need() { have "$1" || fail "Missing command: $1"; }
 valid_name() { [[ "$1" =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
@@ -245,7 +258,7 @@ algokit_python() {
 # functions; never copies a live ledger or resets an existing Docker project.
 chain_create_one() (
   local name="$1" no_start="$2" py target temp project ids
-  valid_name "$name" || { usage 'Usage: chain create NAME [--no-start] (lowercase names)'; return 2; }
+  valid_name "$name" || { usage 'Usage: create algorand NAME [--no-start] (lowercase names)'; return 2; }
   case "$name" in sandbox|algorand|guardian|spy|eth-devnet)
     fail "Reserved chain name: $name"; return 3;; esac
   target="$ALGOKIT_HOME/sandbox_$name"
@@ -330,7 +343,7 @@ if c["name"] != sys.argv[1] or not ports or any(
   trap - EXIT
   info "Created '$name' at $target (Docker chooses free 127.0.0.1 host ports)"
   if (( no_start )); then
-    info "Next: whctl chain start $name"
+    info "Next: whctl start algorand $name"
     return 0
   fi
   chain_start_one "$name" || {
@@ -389,7 +402,7 @@ if not ports or any(p.get("published") or p.get("host_ip")!="127.0.0.1" for p in
       fi;;
     *) fail "'$name' state is '$state'; refusing unsafe reconciliation"; return 3;;
   esac
-  info "AlgoKit '$name' startup requested. Run 'whctl chain wait $name' to wait for RPCs."
+  info "AlgoKit '$name' startup requested. Run 'whctl wait algorand $name' to wait for RPCs."
   share_prepared_chain
 }
 chain_stop_one() {
@@ -406,7 +419,7 @@ chain_restart_one() {
   local name="$1" state
   prepare_chain "$name" && check_unique_project && check_identity || return 1
   state=$(chain_state) || return 1
-  [[ "$state" == running ]] || { fail "'$name' is $state; use chain start instead"; return 3; }
+  [[ "$state" == running ]] || { fail "'$name' is $state. Run 'whctl start algorand $name'."; return 3; }
   compose restart || return 1
   info "Restarted '$name' and preserved its containers. Run 'whctl ports' to check the current endpoints."
   share_prepared_chain
@@ -522,7 +535,7 @@ share_chain_one() {
   state=$(chain_state) || return 1
   case "$state" in
     running|partial) share_prepared_chain;;
-    stopped|not-created) warn "AlgoKit '$1' is $state. Run 'whctl chain start $1' to share it.";;
+    stopped|not-created) warn "AlgoKit '$1' is $state. Run 'whctl start algorand $1' to share it.";;
     *) fail "Cannot share '$1' in state '$state'";;
   esac
 }
@@ -787,7 +800,7 @@ chain_health() {
 chain_wait() {
   local name="${1:-}" limit="${2-180}" deadline remaining output last_error=''
   [[ $# -ge 1 && $# -le 2 && "$limit" =~ ^[1-9][0-9]{0,3}$ ]] ||
-    { usage 'Usage: chain wait NAME [SECONDS] (1–9999 seconds)'; return 2; }
+    { usage 'Usage: wait algorand NAME [SECONDS] (1–9999 seconds)'; return 2; }
   need timeout || return 1
   prepare_chain "$name" || return $?
   check_identity || return $?
@@ -804,7 +817,7 @@ chain_wait() {
     elif (( remaining == 1 )); then sleep 1; fi
   done
   [[ -z "$last_error" ]] || say "$last_error" >&2
-  fail "Timed out waiting for '$name'. Inspect it with 'whctl chain status $name' or 'whctl chain logs $name'."
+  fail "Timed out waiting for '$name'. Inspect it with 'whctl status algorand $name' or 'whctl logs $name'."
   return 124
 }
 chain_genesis() {
@@ -847,7 +860,7 @@ chain_logs() {
 
 # These opt-in smoke tests submit transactions to local devnets.
 chain_smoke() {
-  [[ $# -eq 1 ]] || { usage 'Usage: chain smoke NAME'; return 2; }
+  [[ $# -eq 1 ]] || { usage 'Usage: smoke algorand NAME'; return 2; }
   prepare_chain "$1" && check_identity && need timeout || return 1
   local ep genesis route service accounts account receipt txid response
   ep=$(endpoint algod) || { fail "Algod endpoint unavailable for '$1'"; return 1; }
@@ -1104,16 +1117,14 @@ devnet_stop() {
   else warn 'No whctl-owned Tilt process; external Tilt is not touched.'; fi
 }
 devnet_down() {
-  [[ $# -eq 1 && "$1" == --yes ]] || { usage 'DANGEROUS: devnet-down --yes may remove K8s resources; back up first'; return 2; }
+  confirm_action "Tilt down can remove Kubernetes resources from profile '$PROFILE' for the checkout '$REPO'." "$@" || return $?
   require_tilt_devnet || return 1
   stop_owned_tilt || return 1
   if external_tilt_detected; then fail 'External Tilt is active; stop it before running devnet-down'; return 1; fi
   ( cd -- "$REPO" && tilt down )
 }
-start() {
-  local all=0 guardian
-  if [[ $# -eq 1 && "$1" == --all ]]; then all=1
-  elif (( $# )); then usage 'Usage: start [--all]'; return 2; fi
+start_wormhole() {
+  local guardian
   cluster_start || return 1
   guardian=$(ns get statefulset/guardian --ignore-not-found -o name) || return 1
   if [[ -n "$guardian" ]]; then
@@ -1124,13 +1135,8 @@ start() {
     share_wormhole_node || return 1
     warn 'Minikube started, Wormhole not deployed; run devnet-up when ready.'
   fi
-  if (( all )); then chain_each start --all; fi
 }
-stop() {
-  local all=0
-  if [[ $# -eq 1 && "$1" == --all ]]; then all=1
-  elif (( $# )); then usage 'Usage: stop [--all]'; return 2; fi
-  if (( all )); then chain_each stop --all || return 1; fi
+stop_wormhole() {
   need minikube || return 1
   stop_owned_tilt || return 1
   if cluster_running; then
@@ -1139,10 +1145,32 @@ stop() {
     minikube -p "$PROFILE" stop
   else info 'Minikube already stopped.'; fi
 }
-restart() {
-  if [[ $# -eq 0 ]]; then stop && start
-  elif [[ $# -eq 1 && "$1" == --all ]]; then stop --all && start --all
-  else usage 'Usage: restart [--all]'; return 2; fi
+lifecycle_step() {
+  case "$1:$2" in
+    start:wormhole) start_wormhole;;
+    stop:wormhole) stop_wormhole;;
+    *:algorand) chain_each "$1" --all;;
+    start:all) start_wormhole && chain_each start --all;;
+    stop:all) chain_each stop --all && stop_wormhole;;
+  esac
+}
+lifecycle() {
+  local action="$1" scope
+  shift
+  scope="${1-wormhole}"
+  [[ "$scope" != --all ]] || scope=all
+  if [[ "$scope" == algorand && $# -eq 2 ]] && valid_name "$2"; then
+    if [[ "$action" == restart ]]; then with_chain_lock chain_restart_one "$2"
+    else chain_each "$action" "$2"; fi
+    return $?
+  fi
+  [[ $# -le 1 && ( "$scope" == wormhole || "$scope" == algorand || "$scope" == all ) ]] ||
+    { usage "Usage: $action [wormhole|algorand [NAME]|all]"; return 2; }
+  if [[ "$action" == restart ]]; then
+    lifecycle_step stop "$scope" && lifecycle_step start "$scope"
+  else
+    lifecycle_step "$action" "$scope"
+  fi
 }
 
 wormhole_destroy() {
@@ -1162,7 +1190,7 @@ wormhole_destroy() {
   fi
 }
 
-clean_networks() {
+remove_unused_networks() {
   local shared minikube id network name attached
   shared=$(docker network ls --no-trunc --filter "label=io.whctl.profile=$PROFILE" --format '{{.ID}}') || return 1
   minikube=$(docker network ls --no-trunc --filter 'label=created_by.minikube.sigs.k8s.io=true' \
@@ -1173,23 +1201,18 @@ clean_networks() {
     read -r name attached <<< "$network"
     [[ -n "$name" && "$attached" =~ ^[0-9]+$ ]] || return 1
     if (( attached )); then
-      warn "Keeping Docker network '$name' with $attached attached container(s). Run 'whctl clean --yes' again after they leave."
+      warn "Keeping Docker network '$name' with $attached attached container(s). Run 'whctl remove all' again after they leave."
       continue
     fi
     docker network rm "$id" >/dev/null || return 1
     info "Removed Docker network '$name'"
   done < <(printf '%s\n' "$shared" "$minikube" | LC_ALL=C sort -u)
 }
-clean_devnets() {
+remove_all_devnets() {
   need docker && need minikube || return 1
   docker info >/dev/null 2>&1 || { fail 'Docker daemon unavailable'; return 1; }
   chain_destroy_many delete --all 1 || return 1
-  clean_networks
-}
-clean() {
-  [[ $# -eq 1 && "$1" == --yes ]] || { usage 'Usage: clean --yes (deletes local devnet data)'; return 2; }
-  info "Cleaning Minikube profile '$PROFILE' and AlgoKit LocalNets in '$ALGOKIT_HOME'"
-  with_chain_lock clean_devnets
+  remove_unused_networks
 }
 
 # --- Wormhole readiness and RPC probes ---
@@ -1246,11 +1269,8 @@ sys.exit(0 if valid else 1)
 )
 
 # --- Status, health, and diagnostics ---
-health() {
-  local strict=0 name bad=0
-  if [[ $# -eq 1 && "$1" == --strict ]]; then strict=1
-  elif [[ $# -eq 1 && "$1" == all ]]; then strict=1
-  elif (( $# )); then usage 'Usage: health [all|--strict]'; return 2; fi
+wormhole_health() {
+  local required="$1" name bad=0
   say '=== Wormhole / Minikube ==='
   if cluster_running; then
     for name in algorand eth-devnet guardian spy; do
@@ -1261,12 +1281,30 @@ health() {
       esac
     done
   else
+    if (( required )); then fail "Minikube profile '$PROFILE' is unavailable"; return 1; fi
     warn 'Wormhole Minikube stopped (skipped)'
-    (( strict == 0 )) || bad=1
   fi
-  say '=== AlgoKit LocalNet ==='
-  chain_health --all "$strict" || bad=1
-  warn 'Health checks do not verify cross-chain VAA/Token Bridge transfers.'
+  return "$bad"
+}
+health() {
+  local scope=all name='' strict=0 wormhole_required=0 bad=0
+  case "${1:-}" in
+    wormhole|algorand) scope="$1"; shift;;
+    all) strict=1; shift;; # Keep the historical strict behavior of health all.
+  esac
+  if [[ "$scope" == algorand && $# -gt 0 ]] && valid_name "$1"; then name="$1"; shift; fi
+  if [[ $# -eq 1 && "$1" == --strict ]]; then strict=1
+  elif (( $# )); then usage 'Usage: health [wormhole|algorand [NAME]] [--strict]'; return 2; fi
+  if [[ -n "$name" ]]; then chain_health "$name"; return $?; fi
+  if [[ "$scope" != algorand ]]; then
+    if [[ "$scope" == wormhole ]] || (( strict )); then wormhole_required=1; fi
+    wormhole_health "$wormhole_required" || bad=1
+  fi
+  if [[ "$scope" != wormhole ]]; then
+    say '=== AlgoKit LocalNet ==='
+    chain_health --all "$strict" || bad=1
+  fi
+  if [[ "$scope" != algorand ]]; then warn 'Health checks do not verify cross-chain VAA/Token Bridge transfers.'; fi
   (( bad == 0 )) && info 'All running, discoverable components passed health checks.'
   (( bad == 0 ))
 }
@@ -1282,14 +1320,28 @@ network() {
   warn 'Docker Host loopback is not automatically reachable from other containers.'
   return "$result"
 }
-status() {
+wormhole_status() {
+  local output
   say '=== Wormhole Minikube ==='
-  if cluster_running; then
-    minikube -p "$PROFILE" status || true
-    ns get statefulsets,pods,services -o wide || return 1
+  if have minikube && output=$(minikube -p "$PROFILE" status 2>/dev/null); then
+    say "$output"
+    ns get statefulsets,pods,services -o wide
   else warn 'Minikube stopped'; fi
-  say '=== AlgoKit LocalNet ==='
-  chain_list
+}
+status() {
+  local scope="${1-all}" bad=0
+  if [[ "$scope" == algorand && $# -eq 2 ]] && valid_name "$2"; then
+    chain_status "$2"
+    return $?
+  fi
+  [[ $# -le 1 && ( "$scope" == wormhole || "$scope" == algorand || "$scope" == all ) ]] ||
+    { usage 'Usage: status [wormhole|algorand [NAME]|all]'; return 2; }
+  if [[ "$scope" != algorand ]]; then wormhole_status || bad=1; fi
+  if [[ "$scope" != wormhole ]]; then
+    say '=== AlgoKit LocalNet ==='
+    chain_list || bad=1
+  fi
+  return "$bad"
 }
 dashboard() {
   [[ $# -eq 0 ]] || { usage 'Usage: dashboard'; return 2; }
@@ -1355,7 +1407,8 @@ describe() {
 diagnostics() {
   [[ $# -le 1 ]] || { usage 'Usage: diagnostics [DIRECTORY]'; return 2; }
   local dir="${1:-$STATE/diagnostics-$(date +%Y%m%d-%H%M%S)}"
-  mkdir -p -m 700 -- "$dir" || return 1
+  mkdir -p -- "$(dirname -- "$dir")" || return 1
+  mkdir -m 700 -- "$dir" || { fail "Choose a new directory for diagnostics. Could not create '$dir'."; return 1; }
   df -h / > "$dir/disk.txt" 2>&1 || true
   docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' > "$dir/docker.txt" 2>&1 || true
   chain_list > "$dir/algokit.txt" 2>&1 || true
@@ -1370,14 +1423,22 @@ diagnostics() {
 
 # --- Installation and bootstrap ---
 install_self() {
-  [[ $# -eq 0 ]] || { usage 'Usage: install'; return 2; }
+  [[ $# -eq 0 || ( $# -eq 1 && "$1" == --yes ) ]] || { usage 'Usage: install [--yes]'; return 2; }
   need install || return 1
   local dir="$HOME/.local/bin" source
   local target="$dir/whctl"
   source=$(readlink -f -- "${BASH_SOURCE[0]}") || return 1
-  mkdir -p -m 700 -- "$dir" || return 1
   if [[ "$source" != "$(readlink -f -- "$target" 2>/dev/null || true)" ]]; then
-    install -m 755 -- "$source" "$target" || return 1
+    if [[ -e "$target" || -L "$target" ]]; then
+      if [[ ! -f "$target" || ! -x "$target" || -L "$target" ]] || ! cmp -s -- "$source" "$target"; then
+        confirm_action "Replace the existing executable at '$target'." "$@" || return $?
+      else
+        info "Already installed: $target"
+        return 0
+      fi
+    fi
+    mkdir -p -m 700 -- "$dir" || return 1
+    install -m 755 -T -- "$source" "$target" || return 1
   fi
   info "Installed: $target"
   say 'If needed: export PATH="$HOME/.local/bin:$PATH"'
@@ -1387,8 +1448,9 @@ bootstrap() {
   if [[ $# -eq 1 && "$1" == --install ]]; then do_install=1
   elif (( $# )); then usage 'Usage: bootstrap [--install]'; return 2; fi
   if (( do_install )); then
+    [[ -t 0 ]] || { usage 'bootstrap --install requires a terminal to confirm host changes'; return 2; }
     say 'WARNING: upstream dev-setup.sh may change system packages and Docker permissions.'
-    read -r -p 'Type INSTALL to allow upstream setup: ' confirm || return 1
+    read -r -p 'Type INSTALL to allow upstream setup: ' confirm || { warn 'Cancelled'; return 2; }
     [[ "$confirm" == INSTALL ]] || { warn 'Cancelled'; return 2; }
     if ! have git || ! have curl; then
       need apt-get || return 1
@@ -1418,115 +1480,134 @@ bootstrap() {
 
 # --- Help and command dispatch ---
 help() {
-  (( $# <= 1 )) || { usage 'Usage: whctl help [all]'; return 2; }
-  if (( $# == 1 )); then
-    [[ "$1" == all ]] || { usage 'Usage: whctl help [all]'; return 2; }
+  local topic="${1-quick}"
+  [[ $# -le 1 && ( "$topic" == quick || "$topic" == wormhole || "$topic" == algorand ||
+    "$topic" == troubleshoot || "$topic" == all ) ]] ||
+    { usage 'Usage: whctl help [wormhole|algorand|troubleshoot|all]'; return 2; }
+
+  if [[ "$topic" == quick || "$topic" == all ]]; then
+    cat <<'HELP'
+whctl — Local Wormhole and Algorand development
+
+  whctl start wormhole       Start the Wormhole devnet
+  whctl create algorand dev  Create and start an independent Algorand chain
+  whctl status               See what is running
+  whctl health               Check the running devnets
+  whctl stop all             Stop both environments and keep their data
+
+More help: whctl help wormhole | algorand | troubleshoot
+HELP
   fi
-  cat <<'HELP'
-whctl 1.0.1 — Wormhole + AlgoKit Algorand LocalNets
-
-QUICK START
-  whctl chain create alpha        Create and start a new Algorand chain
-  whctl chain create beta         Create another chain (automatic ports)
-  whctl chain list                List AlgoKit chains
-  whctl ports [NAME]              Show current RPC endpoints
-  whctl share [NAME|--all]        Attach running devnets to a shared Docker network
-  whctl dashboard                 Overview of Wormhole and all chains
-  whctl health all                Health check everything
-
-ALGORAND
-  chain create NAME [--no-start]  New named LocalNet, separate genesis
-  chain list | status [NAME]      List chains / show status
-  chain start|stop NAME|--all     Start/stop without deleting data
-  chain restart NAME              Restart an existing chain
-  chain health [NAME|--all]       Check algod, KMD, Indexer and node
-  chain wait NAME [SECONDS]       Wait for RPC readiness (default 180s)
-  chain smoke NAME                Submit and confirm a devnet self-payment
-  chain logs NAME [LINES]         Show chain logs
+  if [[ "$topic" == wormhole || "$topic" == all ]]; then
+    cat <<'HELP'
 
 WORMHOLE
-  start | stop | restart [--all]  Minikube; --all includes AlgoKit chains
-  devnet-up [--foreground]        Start Tilt (Algorand + 1 Guardian)
-  devnet-stop                     Stop whctl-owned Tilt only
-  status | dashboard | health all | doctor
-  smoke wormhole                  Publish a devnet message and verify its signed VAA
+  start|stop|restart wormhole  Manage the Minikube devnet
+  status|health wormhole       Inspect Wormhole
+  reset wormhole [--yes]       Clear Wormhole data and start fresh
+  remove wormhole [--yes]      Tear down the Minikube profile
+  smoke wormhole               Publish and verify a signed test message
 
-RESET / DELETE (irreversible; --yes required)
-  clean --yes                        Delete devnets and unused managed Docker networks
-  reset wormhole|algorand|all --yes   Clear data and restart
-  delete wormhole|algorand|all --yes  Remove environments
-  chain reset NAME|--all --yes        Clear LocalNet data and restart
-  chain delete NAME|--all --yes       Remove LocalNet and config
-
-OTHER
-  ports | install | version | help [all]
-  whctl help all                 Show advanced commands and examples
-
-New chain ports are Docker-assigned on 127.0.0.1, not fixed 4001/4002.
-Existing Wormhole Algorand is separate and never overwritten.
-Devnet only: creating chains does NOT add Guardian watchers/bridges.
+Use all with lifecycle commands to include both environments.
+remove all also removes unused managed Docker bridges.
 HELP
-  if [[ "${1:-}" == all ]]; then
-    cat <<'ADVANCED'
+  fi
+  if [[ "$topic" == algorand || "$topic" == all ]]; then
+    cat <<'HELP'
 
-ADVANCED COMMANDS
-  chain preflight NAME           Check Compose/project safety
-  chain info NAME                goal node status
-  chain partkeys NAME            goal account listpartkeys
-  chain genesis                  Compare readable genesis hashes
-  network | verify-network       Show endpoints / check health
-  pods | services | events | watch
-  logs NAME [LINES] | describe NAME
-  diagnostics [DIRECTORY]        Metadata snapshot (not a ledger backup)
-  bootstrap [--install]          Clone Wormhole; optional upstream setup
-  devnet-down --yes              DANGEROUS: may delete K8s resources
-  devnet-up --foreground -- TILT_ARGS...
-  WHCTL_PROFILE, WHCTL_NAMESPACE, WHCTL_REPO, WHCTL_STATE,
-  WHCTL_ALGOKIT_HOME, WHCTL_CPUS, WHCTL_MEMORY, WHCTL_DISK
-  WHCTL_SHARED_NETWORK            Docker network for new profiles (default profile name)
+ALGORAND
+  create algorand NAME [--no-start]  Create an independent test chain
+  start|stop|restart algorand [NAME] Manage one or all named chains
+  status|health algorand [NAME]      Inspect one or all chains
+  wait algorand NAME [SECONDS]      Wait for a chain to be ready
+  reset algorand [NAME] [--yes]      Clear ledger data and restart
+  remove algorand [NAME] [--yes]     Remove ledger data and configuration
+  smoke algorand NAME                Send and confirm a test self-payment
 
-EXAMPLES
-  whctl chain create alpha
-  whctl chain create beta --no-start
-  whctl chain start beta
-  whctl chain health --all
-  whctl chain genesis
-  whctl chain reset alpha --yes
-  whctl reset all --yes
-  whctl delete all --yes
-  whctl devnet-up --foreground -- --algorand --num=1
-  bash whctl install             Install to ~/.local/bin/whctl
+Omit NAME to target all discovered chains on commands that accept [NAME].
+HELP
+  fi
+  if [[ "$topic" == troubleshoot || "$topic" == all ]]; then
+    cat <<'HELP'
 
-NOTES
-  Stop/restart preserves existing containers and ledgers; reset/recreate may not.
-  Avoid mixing 'algokit localnet reset/start' with whctl-managed chains.
-  Docker-assigned ports can change on start/restart. Run 'whctl ports' for current endpoints.
-  'health' does not verify Guardian VAA or cross-chain token transfers.
-ADVANCED
+TROUBLESHOOTING
+  doctor                       Check local tools and configuration
+  logs NAME [LINES]             Show logs for a workload or named chain
+  ports [NAME]                  Show current RPC ports
+  share [NAME]                  Attach devnets to the shared Docker network
+  health --strict               Include inactive environments in health checks
+  diagnostics [NEW_DIRECTORY]   Write a metadata snapshot
+
+Wormhole setup and Tilt controls
+  bootstrap [--install]                         Get the Wormhole checkout
+  devnet-up [--foreground] [-- TILT_ARGS...]    Start Tilt
+  devnet-stop | devnet-down [--yes]              Stop Tilt or remove its workloads
+
+install [--yes] installs whctl to ~/.local/bin. version prints the CLI version.
+HELP
   fi
 }
 
 destructive_dispatch() {
   local action="$1"; shift
-  [[ $# -eq 2 && "$2" == --yes ]] || { usage "Usage: $action wormhole|algorand|all --yes"; return 2; }
-  case "$1" in
-    wormhole) wormhole_destroy "$action";;
-    algorand) with_chain_lock chain_destroy_many "$action" --all;;
-    all) with_chain_lock chain_destroy_many "$action" --all 1;;
-    *) usage "Usage: $action wormhole|algorand|all --yes"; return 2;;
+  local target="${1:-}" scope description operation=delete
+  case "$target" in
+    wormhole) scope="Minikube profile '$PROFILE'";;
+    algorand) scope="all AlgoKit LocalNets in '$ALGOKIT_HOME'";;
+    all) scope="Minikube profile '$PROFILE' and all AlgoKit LocalNets in '$ALGOKIT_HOME'";;
+    *) usage "Usage: $action wormhole|algorand [NAME]|all [--yes]"; return 2;;
   esac
+  shift
+  if [[ "$action" != delete && "$target" == algorand && $# -gt 0 ]] && valid_name "$1"; then
+    chain_destroy_confirmed "$action" "$@"
+    return $?
+  fi
+  if [[ "$action" == reset ]]; then
+    operation=reset
+    description="Permanently erase devnet data from $scope and start fresh."
+  else
+    if [[ "$action" == remove && "$target" == all ]]; then scope="$scope and unused managed Docker bridges"; fi
+    description="Permanently remove $scope."
+  fi
+  confirm_action "$description" "$@" || return $?
+  if [[ "$action" == remove && "$target" == all ]]; then
+    info "Removing Minikube profile '$PROFILE' and AlgoKit LocalNets in '$ALGOKIT_HOME'"
+    with_chain_lock remove_all_devnets
+    return $?
+  fi
+  case "$target" in
+    wormhole) wormhole_destroy "$operation";;
+    algorand) with_chain_lock chain_destroy_many "$operation" --all;;
+    all) with_chain_lock chain_destroy_many "$operation" --all 1;;
+  esac
+}
+
+chain_destroy_confirmed() {
+  local action="$1" target="$2" scope description operation=delete
+  shift 2
+  if [[ "$target" == --all ]]; then scope="all AlgoKit LocalNets in '$ALGOKIT_HOME'"
+  else scope="AlgoKit LocalNet '$target' in '$ALGOKIT_HOME'"; fi
+  if [[ "$action" == reset ]]; then
+    operation=reset
+    description="Permanently erase ledger data from $scope and restart."
+  else
+    description="Permanently remove $scope, including ledger data and chain configuration."
+  fi
+  confirm_action "$description" "$@" || return $?
+  with_chain_lock chain_destroy_many "$operation" "$target"
 }
 
 chain_dispatch() {
   local sub="${1:-}"; (( $# == 0 )) || shift
   case "$sub" in
-    reset|delete)
-      [[ $# -eq 2 && "$2" == --yes ]] || { usage "Usage: chain $sub NAME|--all --yes"; return 2; }
-      with_chain_lock chain_destroy_many "$sub" "$1";;
+    reset|remove|delete)
+      [[ "${1:-}" == --all ]] || valid_name "${1:-}" ||
+        { usage "Usage: chain $sub NAME|--all [--yes]"; return 2; }
+      chain_destroy_confirmed "$sub" "$@";;
     create)
-      [[ $# -ge 1 && $# -le 2 ]] || { usage 'Usage: chain create NAME [--no-start]'; return 2; }
+      [[ $# -ge 1 && $# -le 2 ]] || { usage 'Usage: create algorand NAME [--no-start]'; return 2; }
       if (( $# == 2 )); then
-        [[ "$2" == --no-start ]] || { usage 'Usage: chain create NAME [--no-start]'; return 2; }
+        [[ "$2" == --no-start ]] || { usage 'Usage: create algorand NAME [--no-start]'; return 2; }
         with_chain_lock chain_create_one "$1" 1
       else
         with_chain_lock chain_create_one "$1" 0
@@ -1557,7 +1638,7 @@ chain_dispatch() {
       [[ $# -eq 0 ]] || { usage 'Usage: chain genesis'; return 2; }
       chain_genesis;;
     logs) chain_logs "$@";;
-    *) usage 'Usage: chain reset|delete|create|list|status|preflight|start|stop|restart|health|wait|smoke|info|partkeys|genesis|logs'; return 2;;
+    *) usage 'Usage: chain reset|remove|create|list|status|preflight|start|stop|restart|health|wait|smoke|info|partkeys|genesis|logs'; return 2;;
   esac
 }
 
@@ -1566,7 +1647,7 @@ main() {
   local cmd="${1:-help}"
   (( $# == 0 )) || shift
   case "$cmd" in
-    version|--version|doctor|status|network|pods|services|events|watch)
+    version|--version|doctor|network|pods|services|events|watch)
       [[ $# -eq 0 ]] || { usage "Usage: $cmd"; return 2; };;
     verify-network)
       [[ $# -eq 0 || ( $# -eq 1 && ( "$1" == all || "$1" == --strict ) ) ]] ||
@@ -1578,11 +1659,13 @@ main() {
     install) install_self "$@";;
     doctor) doctor "$@";;
     bootstrap) bootstrap "$@";;
-    start) start "$@";;
-    stop) stop "$@";;
-    restart) restart "$@";;
-    reset|delete) destructive_dispatch "$cmd" "$@";;
-    clean) clean "$@";;
+    create|wait)
+      [[ "${1:-}" == algorand ]] || { usage "Usage: $cmd algorand NAME"; return 2; }
+      shift
+      chain_dispatch "$cmd" "$@";;
+    start|stop|restart) lifecycle "$cmd" "$@";;
+    reset|remove|delete) destructive_dispatch "$cmd" "$@";;
+    clean) destructive_dispatch remove all "$@";;
     devnet-up) devnet_up "$@";;
     devnet-stop) devnet_stop "$@";;
     devnet-down) devnet_down "$@";;
@@ -1590,9 +1673,11 @@ main() {
     dashboard) dashboard "$@";;
     health) health "$@";;
     smoke)
-      [[ $# -ge 1 && "$1" == wormhole ]] || { usage 'Usage: smoke wormhole'; return 2; }
-      shift
-      wormhole_smoke "$@";;
+      case "${1:-}" in
+        wormhole) shift; wormhole_smoke "$@";;
+        algorand) shift; chain_smoke "$@";;
+        *) usage 'Usage: smoke wormhole | smoke algorand NAME'; return 2;;
+      esac;;
     network) network "$@";;
     verify-network) network && health "$@";;
     ports) ports "$@";;

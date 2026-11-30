@@ -37,10 +37,13 @@ function fixture(t: TestContext) {
     return dir
   }
 
-  function run(args: string[], env: NodeJS.ProcessEnv = {}, entry = script) {
-    const result = spawnSync(entry, args, {
+  function run(args: string[], env: NodeJS.ProcessEnv = {}, entry = script, answer?: string) {
+    const interactive = answer !== undefined
+    const command = [entry, ...args].map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ')
+    const result = spawnSync(interactive ? 'script' : entry, interactive ? ['-qec', command, '/dev/null'] : args, {
       cwd: root,
       encoding: 'utf8',
+      input: answer,
       timeout: 15_000,
       env: {
         PATH: `${bin}:/usr/bin:/bin`,
@@ -97,6 +100,7 @@ case "$1" in
     case "$*" in
       'config --format json') cat "$file";;
       'config --services') printf 'algod\n';;
+      'ps -a') printf 'algod test container\n';;
       'ps -a --services')
         printf '%s\n' "\${PRESENT-algod}" | sed '/^$/d'
         exit "\${PS_EXIT:-0}";;
@@ -120,13 +124,26 @@ test('CLI rejects invalid arguments before contacting services', t => {
   const f = fixture(t)
   assert.equal(f.run(['help']).code, 0)
   for (const args of [
-    ['status', 'extra'], ['verify-network', 'extra'], ['chain', 'create', '../other'],
+    ['status', 'extra'], ['start', 'extra'], ['health', 'extra'], ['verify-network', 'extra'], ['chain', 'create', '../other'],
     ['delete', 'all'], ['devnet-down'], ['chain', 'reset', 'alpha'],
   ]) {
     assert.equal(f.run(args).code, 2, args.join(' '))
   }
   assert.equal(f.run(['version'], { WHCTL_PROFILE: 'invalid/name' }).code, 2)
   assert.equal(f.calls(), '')
+})
+
+test('default help is a quick start and detailed commands are organized by topic', t => {
+  const f = fixture(t)
+  const quick = f.run([])
+  assert.equal(quick.code, 0, quick.output)
+  assert.match(quick.output, /create algorand dev/)
+  assert.doesNotMatch(quick.output, /devnet-down|diagnostics|chain partkeys/)
+  assert.ok(quick.output.trim().split('\n').length <= 12)
+  assert.match(f.run(['help', 'wormhole']).output, /remove wormhole/)
+  assert.match(f.run(['help', 'algorand']).output, /wait algorand NAME/)
+  assert.match(f.run(['help', 'troubleshoot']).output, /diagnostics/)
+  assert.match(f.run(['help', 'all']).output, /WORMHOLE[\s\S]*ALGORAND[\s\S]*TROUBLESHOOTING/)
 })
 
 test('a copy of whctl.sh runs and installs from a directory with no companion files', t => {
@@ -174,6 +191,69 @@ test('existing containers are started without recreation', t => {
   assert.equal(f.run(['chain', 'start', 'alpha'], { RUNNING: '' }).code, 0)
   assert.match(f.calls(), / -p test_alpha start$/m)
   assert.doesNotMatch(f.calls(), / up -d/)
+})
+
+test('lifecycle commands accept a scope and keep the legacy --all option', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  dockerMock(f)
+  f.mock('minikube', 'exit 0')
+  f.mock('kubectl', 'printf "statefulset.apps/guardian"')
+  const stopped = { RUNNING: '' }
+  for (const action of ['start', 'stop', 'restart']) {
+    const result = f.run([action, 'algorand'], action === 'stop' ? {} : stopped)
+    assert.equal(result.code, 0, result.output)
+  }
+  assert.doesNotMatch(f.calls(), /^minikube |^kubectl /m)
+  assert.match(f.calls(), /-p test_alpha start$/m)
+  assert.match(f.calls(), /-p test_alpha stop$/m)
+  const named = f.run(['start', 'all'])
+  const legacy = f.run(['start', '--all'])
+  assert.equal(named.code, 0, named.output)
+  assert.deepEqual(legacy, named)
+})
+
+test('status and health can target either environment independently', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  dockerMock(f)
+  f.mock('minikube', 'exit 1')
+  const algoStatus = f.run(['status', 'algorand'])
+  assert.equal(algoStatus.code, 0, algoStatus.output)
+  assert.match(algoStatus.output, /alpha\s+running/)
+  assert.doesNotMatch(algoStatus.output, /Wormhole Minikube/)
+  const stopped = { RUNNING: '' }
+  assert.equal(f.run(['health', 'algorand'], stopped).code, 0)
+  assert.equal(f.run(['health', 'algorand', '--strict'], stopped).code, 1)
+  assert.doesNotMatch(f.calls(), /^minikube /m)
+
+  const before = f.calls().length
+  const wormholeStatus = f.run(['status', 'wormhole'])
+  assert.equal(wormholeStatus.code, 0, wormholeStatus.output)
+  assert.doesNotMatch(wormholeStatus.output, /AlgoKit/)
+  assert.equal(f.run(['health', 'wormhole']).code, 1)
+  assert.doesNotMatch(f.calls().slice(before), /^docker /m)
+  assert.equal(f.run(['health', 'all'], stopped).code, 1)
+})
+
+test('shared verbs can target a specific Algorand chain', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  const beta = f.chain('beta')
+  dockerMock(f)
+  const stopped = { RUNNING: '' }
+  assert.equal(f.run(['create', 'wormhole', 'alpha']).code, 2)
+  assert.equal(f.run(['start', 'algorand', 'alpha'], stopped).code, 0)
+  assert.equal(f.run(['restart', 'algorand', 'alpha']).code, 0)
+  assert.equal(f.run(['stop', 'algorand', 'alpha']).code, 0)
+  const result = f.run(['status', 'algorand', 'alpha'])
+  assert.equal(result.code, 0, result.output)
+  assert.match(result.output, /AlgoKit alpha \/ project test_alpha/)
+  assert.equal(f.run(['health', 'algorand', 'alpha'], stopped).code, 1)
+  assert.equal(f.run(['remove', 'algorand', 'alpha']).code, 2)
+  assert.equal(f.run(['remove', 'algorand', 'alpha', '--yes']).code, 0)
+  assert.doesNotThrow(() => readFileSync(join(beta, 'compose.yml')))
+  assert.doesNotMatch(f.calls(), / -p test_beta |^minikube /m)
 })
 
 test('chain start attaches its RPC container and prints Codex and pod endpoints', t => {
@@ -386,7 +466,7 @@ test('delete all checks every chain before deleting the cluster or any chain', t
   assert.doesNotMatch(f.calls(), /minikube delete| down --volumes/)
 })
 
-test('clean requires confirmation and removes only empty networks labeled for the profile', t => {
+test('remove all and legacy clean remove only empty networks labeled for the profile', t => {
   const f = fixture(t)
   f.mock('ss', 'exit 0')
   f.mock('pgrep', 'exit 1')
@@ -401,17 +481,74 @@ case "$*" in
   'network rm empty-id') exit 0;;
   *) exit 90;;
 esac`)
-  assert.equal(f.run(['clean']).code, 2)
+  assert.equal(f.run(['remove', 'all']).code, 2)
   assert.equal(f.calls(), '')
+  const interactive = f.run(['remove', 'all'], {}, script, 'yes\n')
+  assert.equal(interactive.code, 0, interactive.output)
+  assert.match(interactive.output, /Continue\? \[y\/N\]/)
+  assert.match(interactive.output, /Removed Docker network 'devnet'/)
   const result = f.run(['clean', '--yes'])
   assert.equal(result.code, 0, result.output)
   assert.match(result.output, /Removed Docker network 'devnet'/)
   assert.match(result.output, /Keeping Docker network 'with-codex'/)
-  assert.equal(f.calls().match(/^docker network rm empty-id$/gm)?.length, 1)
+  const legacy = f.run(['delete', 'all', '--yes'])
+  assert.equal(legacy.code, 0, legacy.output)
+  assert.equal(f.calls().match(/^docker network rm empty-id$/gm)?.length, 2)
+  assert.equal(f.calls().match(/^docker network ls /gm)?.length, 4)
   assert.doesNotMatch(f.calls(), /network rm occupied-id|prune/)
 })
 
-test('clean tears down stopped chains even when retired directories sort last', t => {
+test('destructive prompts default to cancellation without contacting services', t => {
+  const f = fixture(t)
+  for (const [args, scope] of [
+    [['clean'], /unused managed Docker bridges/],
+    [['remove', 'all'], /unused managed Docker bridges/],
+    [['reset', 'wormhole'], /Minikube profile 'test-profile'/],
+    [['delete', 'algorand'], /all AlgoKit LocalNets/],
+    [['delete', 'all'], /Minikube profile 'test-profile' and all AlgoKit/],
+    [['chain', 'reset', 'alpha'], /LocalNet 'alpha'/],
+    [['chain', 'delete', '--all'], /all AlgoKit LocalNets/],
+    [['chain', 'remove', 'alpha'], /LocalNet 'alpha'.*chain configuration/],
+    [['devnet-down'], /Tilt down can remove Kubernetes resources/],
+  ] as const) {
+    const result = f.run([...args], {}, script, '\n')
+    assert.equal(result.code, 2, result.output)
+    assert.match(result.output, scope)
+    assert.match(result.output, /Continue\? \[y\/N\]/)
+    assert.match(result.output, /Cancelled/)
+  }
+  const piped = f.run(['clean'])
+  assert.match(piped.output, /Pass --yes/)
+  const installer = f.run(['bootstrap', '--install'], {}, script, 'n\n')
+  assert.equal(installer.code, 2, installer.output)
+  assert.match(installer.output, /Type INSTALL to allow upstream setup/)
+  assert.equal(f.calls(), '')
+})
+
+test('install asks before replacing an executable and diagnostics refuses an existing directory', t => {
+  const f = fixture(t)
+  const bin = join(f.root, '.local', 'bin')
+  mkdirSync(bin, { recursive: true })
+  const installed = join(bin, 'whctl')
+  writeFileSync(installed, 'previous install', { mode: 0o755 })
+  const cancelled = f.run(['install'], {}, script, 'n\n')
+  assert.equal(cancelled.code, 2, cancelled.output)
+  assert.match(cancelled.output, /Replace the existing executable/)
+  assert.equal(readFileSync(installed, 'utf8'), 'previous install')
+  assert.equal(f.run(['install', '--yes']).code, 0)
+  assert.deepEqual(readFileSync(installed), readFileSync(script))
+
+  const existing = join(f.root, 'reports')
+  mkdirSync(existing)
+  const report = join(existing, 'disk.txt')
+  writeFileSync(report, 'saved report')
+  const result = f.run(['diagnostics', existing])
+  assert.equal(result.code, 1)
+  assert.match(result.output, /Choose a new directory/)
+  assert.equal(readFileSync(report, 'utf8'), 'saved report')
+})
+
+test('remove all tears down stopped chains even when retired directories sort last', t => {
   const f = fixture(t)
   const active = f.chain('alpha')
   const retired = f.chain('zz.retired-20261126')
@@ -419,7 +556,7 @@ test('clean tears down stopped chains even when retired directories sort last', 
   f.mock('ss', 'exit 0')
   f.mock('pgrep', 'exit 1')
   f.mock('minikube', '[[ "$*" == "delete -p test-profile" ]]')
-  const result = f.run(['clean', '--yes'], { RUNNING: '' })
+  const result = f.run(['remove', 'all', '--yes'], { RUNNING: '' })
   assert.equal(result.code, 0, result.output)
   assert.match(f.calls(), /^minikube delete -p test-profile$/m)
   assert.match(f.calls(), /-p test_alpha down --volumes/)
@@ -427,7 +564,7 @@ test('clean tears down stopped chains even when retired directories sort last', 
   assert.doesNotThrow(() => readFileSync(join(retired, 'compose.yml')))
 })
 
-test('delete accepts AlgoKit template mounts and rejects unexpected writable mounts', t => {
+test('chain remove accepts AlgoKit template mounts and rejects unexpected writable mounts', t => {
   const f = fixture(t)
   const mounts = [
     ['algod_config.json', '/etc/algorand/config.json'],
@@ -451,11 +588,11 @@ test('delete accepts AlgoKit template mounts and rejects unexpected writable mou
     }))
   }
   dockerMock(f)
-  const invalid = f.run(['chain', 'delete', 'invalid', '--yes'])
+  const invalid = f.run(['chain', 'remove', 'invalid', '--yes'])
   assert.equal(invalid.code, 1)
   assert.match(invalid.output, /Unexpected writable bind mount/)
   assert.doesNotMatch(f.calls(), / down --volumes/)
-  const valid = f.run(['chain', 'delete', 'valid', '--yes'])
+  const valid = f.run(['chain', 'remove', 'valid', '--yes'])
   assert.equal(valid.code, 0, valid.output)
   assert.match(f.calls(), /-p test_valid down --volumes/)
 })

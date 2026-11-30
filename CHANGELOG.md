@@ -6,7 +6,6 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 
 ### Added
 
-- `clean --yes` deletes the configured local devnets and removes unused Docker bridges managed for that profile.
 - A shared Docker bridge and setup output for connecting Codex or another container to Wormhole and AlgoKit RPCs. The `share` command can also attach running environments.
 - `chain wait NAME [SECONDS]` to wait for LocalNet RPC readiness and `ports NAME` to look up one chain's endpoints.
 - Functional smoke tests for publishing and verifying a signed Wormhole VAA and submitting a confirmed Algorand self-payment.
@@ -15,6 +14,11 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 
 ### Improved
 
+- The default help is a short quick start with separate topic pages. Manage a named Algorand chain with the same verbs as Wormhole, for example `start algorand NAME`. Existing commands remain available.
+- Use the same `wormhole`, `algorand`, and `all` targets for lifecycle commands. Status and health can focus on one environment. The help groups common workflows separately from advanced controls.
+- Use `reset` to clear data and restart, or `remove` to tear down. `remove all` also removes unused managed Docker bridges. The original `delete` and `clean` commands remain compatible.
+- Interactive confirmation for cleanup, reset, deletion, Tilt teardown, and replacement of installed executables. Use `--yes` to explicitly confirm in automation.
+- Diagnostics write to a fresh directory to preserve earlier reports.
 - Startup errors identify the specific missing Tiltfile, tool, or Kubernetes context. Foreground mode uses Tilt's default terminal view.
 - Health checks validate Ethereum JSON-RPC responses and report an error when an explicitly requested LocalNet is inactive.
 - Chain listing checks Docker and Compose availability once per listing. The CLI explains that Docker-assigned ports can change after restarting containers.
