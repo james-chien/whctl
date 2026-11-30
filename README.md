@@ -102,6 +102,16 @@ Smoke tests spend devnet fees and write transactions. The Algorand test requires
 
 Wormhole's Algorand workload and the AlgoKit LocalNets are separate environments. Use `chain stop NAME` to stop a LocalNet and keep ledger data. `reset`, `delete`, and `devnet-down` require `--yes` and can remove data or workloads. Run `./whctl.sh help all` for their scopes.
 
+### Start from scratch
+
+```sh
+./whctl.sh clean --yes
+```
+
+This deletes the configured Minikube profile, its Kubernetes workloads and registry data, and all discovered AlgoKit LocalNets under the configured config directory, including their containers, ledgers, and chain configs. It also removes unused Docker bridges labeled for this profile by whctl or Minikube. A bridge with attached containers is reported and kept.
+
+The Wormhole checkout, diagnostic reports, Docker images and build cache, and unrelated Docker resources stay available. Recreate your devnets with `./whctl.sh start` and `./whctl.sh chain create NAME`.
+
 ## Development
 
 ```sh

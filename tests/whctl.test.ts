@@ -385,6 +385,31 @@ test('delete all checks every chain before deleting the cluster or any chain', t
   assert.doesNotMatch(f.calls(), /minikube delete| down --volumes/)
 })
 
+test('clean requires confirmation and removes only empty networks labeled for the profile', t => {
+  const f = fixture(t)
+  f.mock('ss', 'exit 0')
+  f.mock('pgrep', 'exit 1')
+  f.mock('minikube', '[[ "$*" == "delete -p test-profile" ]]')
+  f.mock('docker', shell`
+case "$*" in
+  info) exit 0;;
+  *'label=io.whctl.profile=test-profile'*) printf 'empty-id\noccupied-id\n';;
+  *'label=created_by.minikube.sigs.k8s.io=true --filter label=name.minikube.sigs.k8s.io=test-profile'*) printf 'empty-id\n';;
+  'network inspect '*empty-id) printf 'devnet 0\n';;
+  'network inspect '*occupied-id) printf 'with-codex 1\n';;
+  'network rm empty-id') exit 0;;
+  *) exit 90;;
+esac`)
+  assert.equal(f.run(['clean']).code, 2)
+  assert.equal(f.calls(), '')
+  const result = f.run(['clean', '--yes'])
+  assert.equal(result.code, 0, result.output)
+  assert.match(result.output, /Removed Docker network 'devnet'/)
+  assert.match(result.output, /Keeping Docker network 'with-codex'/)
+  assert.equal(f.calls().match(/^docker network rm empty-id$/gm)?.length, 1)
+  assert.doesNotMatch(f.calls(), /network rm occupied-id|prune/)
+})
+
 test('delete accepts AlgoKit template mounts and rejects unexpected writable mounts', t => {
   const f = fixture(t)
   const mounts = [

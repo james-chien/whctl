@@ -451,7 +451,7 @@ select_shared_network() {
 ensure_shared_network() {
   local driver
   if ! driver=$(docker network inspect --format '{{.Driver}}' "$SHARED_NETWORK" 2>/dev/null); then
-    docker network create --driver bridge "$SHARED_NETWORK" >/dev/null ||
+    docker network create --driver bridge --label "io.whctl.profile=$PROFILE" "$SHARED_NETWORK" >/dev/null ||
       docker network inspect "$SHARED_NETWORK" >/dev/null || return 1
     driver=$(docker network inspect --format '{{.Driver}}' "$SHARED_NETWORK") || return 1
   fi
@@ -1162,6 +1162,35 @@ wormhole_destroy() {
   fi
 }
 
+clean_networks() {
+  local shared minikube id network name attached
+  shared=$(docker network ls --no-trunc --filter "label=io.whctl.profile=$PROFILE" --format '{{.ID}}') || return 1
+  minikube=$(docker network ls --no-trunc --filter 'label=created_by.minikube.sigs.k8s.io=true' \
+    --filter "label=name.minikube.sigs.k8s.io=$PROFILE" --format '{{.ID}}') || return 1
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    network=$(docker network inspect --format '{{.Name}} {{len .Containers}}' "$id") || return 1
+    read -r name attached <<< "$network"
+    [[ -n "$name" && "$attached" =~ ^[0-9]+$ ]] || return 1
+    if (( attached )); then
+      warn "Keeping Docker network '$name' with $attached attached container(s). Run 'whctl clean --yes' again after they leave."
+      continue
+    fi
+    docker network rm "$id" >/dev/null || return 1
+    info "Removed Docker network '$name'"
+  done < <(printf '%s\n' "$shared" "$minikube" | LC_ALL=C sort -u)
+}
+clean_devnets() {
+  need docker && need minikube || return 1
+  docker info >/dev/null 2>&1 || { fail 'Docker daemon unavailable'; return 1; }
+  chain_destroy_many delete --all 1 || return 1
+  clean_networks
+}
+clean() {
+  [[ $# -eq 1 && "$1" == --yes ]] || { usage 'Usage: clean --yes (deletes local devnet data)'; return 2; }
+  with_chain_lock clean_devnets
+}
+
 # --- Wormhole readiness and RPC probes ---
 # --- Readiness + active RPC probes; no persistent port-forward command. ---
 sts_ready() {
@@ -1422,6 +1451,7 @@ WORMHOLE
   smoke wormhole                  Publish a devnet message and verify its signed VAA
 
 RESET / DELETE (irreversible; --yes required)
+  clean --yes                        Delete devnets and unused managed Docker networks
   reset wormhole|algorand|all --yes   Clear data and restart
   delete wormhole|algorand|all --yes  Remove environments
   chain reset NAME|--all --yes        Clear LocalNet data and restart
@@ -1551,6 +1581,7 @@ main() {
     stop) stop "$@";;
     restart) restart "$@";;
     reset|delete) destructive_dispatch "$cmd" "$@";;
+    clean) clean "$@";;
     devnet-up) devnet_up "$@";;
     devnet-stop) devnet_stop "$@";;
     devnet-down) devnet_down "$@";;
