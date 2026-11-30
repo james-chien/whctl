@@ -6,6 +6,11 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 
 ### Added
 
+- `wallet rename [CHAIN] OLD_NAME NEW_NAME` renames a LocalNet wallet while keeping its accounts.
+
+- `use algorand CHAIN` saves an active LocalNet so wallet and transfer commands can omit the chain name.
+- `wallet faucet` lists LocalNet's pre-funded wallet accounts with balances and optional asset and application details. `wallet faucet-key` explicitly exports one account's mnemonic.
+- Create and list Algorand development wallets, generate addresses, export individual private mnemonics, check ALGO and ASA balances, fund accounts from the LocalNet faucet, and transfer assets.
 - A shared Docker bridge and setup output for connecting Codex or another container to Wormhole and AlgoKit RPCs. The `share` command can also attach running environments.
 - `chain wait NAME [SECONDS]` to wait for LocalNet RPC readiness and `ports NAME` to look up one chain's endpoints.
 - Functional smoke tests for publishing and verifying a signed Wormhole VAA and submitting a confirmed Algorand self-payment.
@@ -13,6 +18,12 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 - A TypeScript CLI regression suite, contributor guidance, and GitHub Actions checks.
 
 ### Improved
+
+- Wallet account lists, balances, faucet listings, funding, and transfers accept `--human` to display ALGO amounts and fees in decimal ALGO.
+
+- `transfer FROM TO AMOUNT` finds the wallet from the sender's address and uses the active Algorand chain. Use `--chain` to override it. The older `transfer algorand …` forms still work.
+
+- `wallet key ADDRESS` finds the wallet automatically when one LocalNet is running. Specify `wallet key CHAIN ADDRESS` when working with multiple chains.
 
 - The default help is a short quick start with separate topic pages. Manage a named Algorand chain with the same verbs as Wormhole, for example `start algorand NAME`. Existing commands remain available.
 - Use the same `wormhole`, `algorand`, and `all` targets for lifecycle commands. Status and health can focus on one environment. The help groups common workflows separately from advanced controls.

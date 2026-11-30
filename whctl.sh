@@ -753,6 +753,287 @@ run_chain_goal() {
     partkeys) compose exec -T "$service" goal account listpartkeys;;
   esac
 }
+
+# --- Algorand development wallets ---
+ALGO_FAUCET_WALLET=unencrypted-default-wallet
+ACTIVE_ALGORAND_FILE="$STATE/active-algorand-chain"
+
+valid_algo_address() { [[ "$1" =~ ^[A-Z2-7]{58}$ ]]; }
+valid_algo_amount() { [[ "$1" =~ ^(0|[1-9][0-9]*)$ ]]; }
+prepare_wallet_chain() {
+  prepare_chain "$1" && check_identity || return 1
+  local route port genesis
+  route=$(service_for_kind algod) || { fail "Cannot locate algod for '$1'"; return 1; }
+  IFS=$'\t' read -r ALGO_SERVICE port <<< "$route"
+  ALGO_URL="http://127.0.0.1:$port"
+  genesis=$(compose exec -T "$ALGO_SERVICE" curl -fsS --max-time 5 "$ALGO_URL/genesis" </dev/null) || return 1
+  python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("devmode") is not True)' <<< "$genesis" ||
+    fail "Wallet commands require an AlgoKit DevMode LocalNet"
+}
+wallet_goal() {
+  compose exec -T "$ALGO_SERVICE" goal "$@" </dev/null
+}
+running_wallet_chain() {
+  local names name route service running selected=''
+  names=$(chain_names) || return 1
+  while IFS= read -r name; do
+    [[ -n "$name" ]] || continue
+    prepare_chain "$name" || return 1
+    running=$(compose ps --status running --services) || return 1
+    [[ -n "$running" ]] || continue
+    route=$(service_for_kind algod) || { fail "Cannot locate algod for '$name'"; return 1; }
+    service="${route%%$'\t'*}"
+    grep -Fxq -- "$service" <<< "$running" || continue
+    if [[ -n "$selected" ]]; then
+      fail "Multiple LocalNets are running. Set one with 'whctl use algorand CHAIN' or specify the chain in this command."
+      return 1
+    fi
+    selected="$name"
+  done <<< "$names"
+  [[ -n "$selected" ]] || { fail 'Start an AlgoKit LocalNet or specify a chain'; return 1; }
+  say "$selected"
+}
+default_wallet_chain() {
+  local chain
+  if [[ ! -e "$ACTIVE_ALGORAND_FILE" ]]; then running_wallet_chain; return $?; fi
+  chain=$(cat -- "$ACTIVE_ALGORAND_FILE") || return 1
+  valid_name "$chain" || { fail "Invalid active chain. Set one with 'whctl use algorand CHAIN'."; return 1; }
+  resolve_chain "$chain" || { fail "Select another chain with 'whctl use algorand CHAIN'."; return 1; }
+  say "$chain"
+}
+use_algorand() {
+  [[ $# -ge 1 && $# -le 2 && "$1" == algorand ]] ||
+    { usage 'Usage: use algorand [CHAIN|--clear]'; return 2; }
+  if [[ $# -eq 1 ]]; then default_wallet_chain; return $?; fi
+  if [[ "$2" == --clear ]]; then
+    rm -f -- "$ACTIVE_ALGORAND_FILE" || return 1
+    info 'Cleared the active Algorand chain'
+    return 0
+  fi
+  resolve_chain "$2" || return $?
+  init_state || return 1
+  local temp
+  temp=$(mktemp "$STATE/.active-algorand-chain.XXXXXX") || return 1
+  if ! printf '%s\n' "$2" > "$temp" || ! mv -fT -- "$temp" "$ACTIVE_ALGORAND_FILE"; then
+    rm -f -- "$temp"
+    fail 'Could not save the active Algorand chain'
+    return 1
+  fi
+  info "Active Algorand chain: $2"
+}
+wallet_for_address() {
+  local address="$1" listing displayed wallet accounts candidates
+  listing=$(wallet_goal wallet list) || return 1
+  while IFS= read -r displayed; do
+    [[ -n "$displayed" ]] || continue
+    candidates=("$displayed")
+    if [[ "$displayed" == *' (default)' ]]; then candidates+=("${displayed% (default)}"); fi
+    for wallet in "${candidates[@]}"; do
+      accounts=$(wallet_goal account list --wallet="$wallet" 2>/dev/null) || continue
+      if awk -F '\t' -v address="$address" '$3 == address { found=1 } END { exit !found }' <<< "$accounts"; then
+        say "$wallet"
+        return 0
+      fi
+    done
+  done < <(sed -nE 's/^Wallet:[[:blank:]](.*)$/\1/p' <<< "$listing")
+  fail "Address '$address' was not found in an accessible wallet on '$CHAIN_NAME'."
+}
+wallet_key() {
+  local chain='' wallet='' address="${!#}" syntax='Usage: wallet key [CHAIN [WALLET]] ADDRESS'
+  [[ $# -ge 1 && $# -le 3 ]] && valid_algo_address "$address" ||
+    { usage "$syntax"; return 2; }
+  if (( $# == 1 )); then chain=$(default_wallet_chain) || return 1
+  else chain="$1"; fi
+  if (( $# == 3 )); then
+    [[ -n "$2" ]] || { usage "$syntax"; return 2; }
+    wallet="$2"
+  fi
+  prepare_wallet_chain "$chain" || return 1
+  if [[ -z "$wallet" ]]; then wallet=$(wallet_for_address "$address") || return 1; fi
+  wallet_goal account export --wallet="$wallet" --address="$address"
+}
+wallet_add_account() {
+  local result address
+  result=$(wallet_goal account new --wallet="$1") || return 1
+  address=$(sed -nE 's/^Created new account with address ([A-Z2-7]{58})$/\1/p' <<< "$result")
+  valid_algo_address "$address" || { fail "Could not read the new address. Run 'whctl wallet accounts $CHAIN_NAME $1'."; return 1; }
+  say "$address"
+}
+wallet_create() {
+  prepare_wallet_chain "$1" || return 1
+  wallet_goal wallet new --unencrypted --no-display-seed "$2" >/dev/null || return 1
+  wallet_add_account "$2" || {
+    fail "Wallet '$2' was created. Check 'whctl wallet accounts $1 $2' and use 'wallet add-account' if it is empty."
+    return 1
+  }
+}
+wallet_balance() {
+  local response
+  response=$(compose exec -T "$ALGO_SERVICE" sh -c '
+    token=$(cat "$ALGORAND_DATA/algod.token") || exit 1
+    exec curl -fsS --max-time 5 -H "X-Algo-API-Token: $token" "$1"
+  ' sh "$ALGO_URL/v2/accounts/$1" </dev/null) || return 1
+  python3 -c '
+import json, sys
+account = json.load(sys.stdin)
+print("{} microALGO".format(account["amount"]))
+for asset in account.get("assets") or []:
+    print("Asset {}: {} base units".format(asset["asset-id"], asset["amount"]))
+' <<< "$response"
+}
+wallet_fund() {
+  local accounts sender
+  accounts=$(wallet_goal account list --wallet="$ALGO_FAUCET_WALLET") || return 1
+  sender=$(awk -v amount="$2" 'length($2)==58 && $2 ~ /^[A-Z2-7]+$/ && $4 > amount {print $2; exit}' <<< "$accounts")
+  [[ -n "$sender" ]] || { fail 'No funded account found in the LocalNet faucet wallet'; return 1; }
+  wallet_goal clerk send --wallet="$ALGO_FAUCET_WALLET" --from="$sender" --to="$1" --amount="$2"
+}
+algo_output() {
+  local human="$1"
+  shift
+  if (( ! human )); then "$@"; return $?; fi
+  "$@" | python3 -c '
+import re
+import sys
+
+def algo(amount):
+    whole, fraction = divmod(int(amount), 1_000_000)
+    decimal = f".{fraction:06d}".rstrip("0") if fraction else ""
+    return f"{whole:,}{decimal} ALGO"
+
+units = re.compile(r"\b([0-9]+)[ \t]+microalgos?\b", re.IGNORECASE)
+fee = re.compile(r"(Fee set to |\(fee )([0-9]+)(?=[)\r\n]|$)")
+
+def with_units(text):
+    return units.sub(lambda match: algo(match[1]), text)
+
+for line in sys.stdin:
+    fields = line.split("\t")
+    if line.startswith("[") and len(fields) >= 4:
+        fields[3] = with_units(fields[3])
+        line = "\t".join(fields)
+    else:
+        line = with_units(line)
+    if line.startswith(("Sent ", "Issued transaction from account ")):
+        line = fee.sub(lambda match: match[1] + algo(match[2]), line)
+    sys.stdout.write(line)
+'
+}
+wallet_rename() {
+  prepare_wallet_chain "$1" || return 1
+  wallet_goal wallet rename -- "$2" "$3"
+}
+wallet_dispatch() {
+  local action="${1:-}" chain='' count syntax detail='' human=0
+  if (( $# )); then shift; fi
+  case "$action" in
+    key) wallet_key "$@"; return $?;;
+    list)
+      count=0; syntax='wallet list [CHAIN]';;
+    faucet)
+      count=0; syntax='wallet faucet [CHAIN] [--info] [--human]';;
+    create|add-account)
+      count=1; syntax="wallet $action [CHAIN] WALLET";;
+    rename)
+      count=2; syntax='wallet rename [CHAIN] OLD_NAME NEW_NAME';;
+    accounts)
+      count=1; syntax='wallet accounts [CHAIN] WALLET [--human]';;
+    faucet-key)
+      count=1; syntax='wallet faucet-key [CHAIN] ADDRESS';;
+    balance)
+      count=1; syntax='wallet balance [CHAIN] ADDRESS [--human]';;
+    fund)
+      count=2; syntax='wallet fund [CHAIN] ADDRESS MICROALGOS [--human]';;
+    *) usage 'Usage: wallet create|rename|list|accounts|add-account|key|balance|faucet|faucet-key|fund'; return 2;;
+  esac
+  while (( $# )); do
+    case "$action:${!#}" in
+      faucet:--info)
+        [[ -z "$detail" ]] || { usage "Usage: $syntax"; return 2; }
+        detail=--info;;
+      accounts:--human|balance:--human|faucet:--human|fund:--human)
+        (( ! human )) || { usage "Usage: $syntax"; return 2; }
+        human=1;;
+      *) break;;
+    esac
+    set -- "${@:1:$#-1}"
+  done
+  if (( $# == count + 1 )); then
+    valid_name "$1" || { usage "Usage: $syntax"; return 2; }
+    chain="$1"
+    shift
+  fi
+  [[ $# -eq "$count" ]] || { usage "Usage: $syntax"; return 2; }
+  case "$action" in
+    create) valid_name "$1" || { usage "Usage: $syntax (lowercase names)"; return 2; };;
+    rename)
+      [[ -n "$1" ]] && valid_name "$2" || { usage "Usage: $syntax (lowercase new name)"; return 2; }
+      [[ "$1" != "$ALGO_FAUCET_WALLET" && "$2" != "$ALGO_FAUCET_WALLET" ]] ||
+        { usage "The LocalNet faucet wallet name is reserved: $ALGO_FAUCET_WALLET"; return 2; };;
+    accounts|add-account) [[ -n "$1" ]] || { usage "Usage: $syntax"; return 2; };;
+    faucet-key|balance) valid_algo_address "$1" || { usage "Usage: $syntax"; return 2; };;
+    fund)
+      valid_algo_address "$1" && valid_algo_amount "$2" && [[ "$2" != 0 ]] ||
+        { usage "Usage: $syntax"; return 2; };;
+  esac
+  if [[ -z "$chain" ]]; then chain=$(default_wallet_chain) || return 1; fi
+  case "$action" in
+    create) with_chain_lock wallet_create "$chain" "$1"; return $?;;
+    rename) with_chain_lock wallet_rename "$chain" "$1" "$2"; return $?;;
+  esac
+  prepare_wallet_chain "$chain" || return 1
+  case "$action" in
+    list) wallet_goal wallet list;;
+    faucet) algo_output "$human" wallet_goal account list --wallet="$ALGO_FAUCET_WALLET" ${detail:+"$detail"};;
+    faucet-key) wallet_goal account export --wallet="$ALGO_FAUCET_WALLET" --address="$1";;
+    accounts) algo_output "$human" wallet_goal account list --wallet="$1";;
+    add-account) wallet_add_account "$1";;
+    balance) algo_output "$human" wallet_balance "$1";;
+    fund) algo_output "$human" wallet_fund "$1" "$2";;
+  esac
+}
+transfer_algorand() {
+  local syntax='Usage: transfer FROM TO AMOUNT [--asset ID] [--chain CHAIN] [--human]'
+  local legacy=0 human=0 chain='' wallet='' asset='' option command=(clerk send)
+  if [[ "${1:-}" == algorand ]]; then legacy=1; shift; fi
+  while (( $# )); do
+    option="${!#}"
+    if [[ "$option" == --human ]]; then
+      (( ! human )) || { usage "$syntax"; return 2; }
+      human=1
+      set -- "${@:1:$#-1}"
+      continue
+    fi
+    (( $# >= 2 )) || break
+    case "${@: -2:1}" in
+      --asset)
+        [[ -z "$asset" && "$option" != 0 ]] && valid_algo_amount "$option" || { usage "$syntax"; return 2; }
+        asset="$option"
+        command=(asset send --assetid="$asset");;
+      --chain)
+        [[ -z "$chain" ]] && valid_name "$option" || { usage "$syntax"; return 2; }
+        chain="$option";;
+      *) break;;
+    esac
+    set -- "${@:1:$#-2}"
+  done
+  # Older forms accepted a positional wallet, optionally preceded by a chain.
+  if (( legacy && $# == 5 )); then
+    [[ -z "$chain" ]] && valid_name "$1" || { usage "$syntax"; return 2; }
+    chain="$1"; shift
+  fi
+  if (( legacy && $# == 4 )); then
+    [[ -n "$1" ]] || { usage "$syntax"; return 2; }
+    wallet="$1"; shift
+  fi
+  [[ $# -eq 3 ]] && valid_algo_address "$1" && valid_algo_address "$2" && valid_algo_amount "$3" ||
+    { usage "$syntax"; return 2; }
+  if [[ -z "$chain" ]]; then chain=$(default_wallet_chain) || return 1; fi
+  prepare_wallet_chain "$chain" || return 1
+  if [[ -z "$wallet" ]]; then wallet=$(wallet_for_address "$1") || return 1; fi
+  algo_output "$human" wallet_goal "${command[@]}" --wallet="$wallet" --from="$1" --to="$2" --amount="$3"
+}
+
 chain_health_one() {
   local name="$1" strict="${2:-0}" state ep
   prepare_chain "$name" && check_identity || return 1
@@ -1525,6 +1806,22 @@ ALGORAND
   smoke algorand NAME                Send and confirm a test self-payment
 
 Omit NAME to target all discovered chains on commands that accept [NAME].
+
+LOCALNET WALLETS
+  use algorand [CHAIN|--clear]              Set, show, or clear the active chain
+  wallet create [CHAIN] WALLET             Create a test wallet and print its first address
+  wallet rename [CHAIN] OLD_NAME NEW_NAME  Rename a test wallet
+  wallet list [CHAIN]                      List wallets
+  wallet accounts [CHAIN] WALLET [--human] List addresses and balances
+  wallet add-account [CHAIN] WALLET        Generate another address
+  wallet balance [CHAIN] ADDRESS [--human] Show ALGO and asset holdings
+  wallet key [CHAIN] ADDRESS               Find and export an account's private mnemonic
+  wallet faucet [CHAIN] [--info] [--human] List pre-funded addresses and balances
+  wallet faucet-key [CHAIN] ADDRESS        Export one faucet account's private mnemonic
+  wallet fund [CHAIN] ADDRESS MICROALGOS [--human]
+    Fund a test address from the LocalNet faucet.
+  transfer FROM TO AMOUNT [--asset ID] [--chain CHAIN] [--human]
+    Find the sender's wallet and send microALGO or asset base units.
 HELP
   fi
   if [[ "$topic" == troubleshoot || "$topic" == all ]]; then
@@ -1681,6 +1978,9 @@ main() {
     network) network "$@";;
     verify-network) network && health "$@";;
     ports) ports "$@";;
+    wallet) wallet_dispatch "$@";;
+    use) use_algorand "$@";;
+    transfer) transfer_algorand "$@";;
     share) share "$@";;
     chain) chain_dispatch "$@";;
     pods) require_cluster && ns get pods -o wide;;

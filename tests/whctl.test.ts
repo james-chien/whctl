@@ -428,6 +428,131 @@ esac`)
   assert.match(f.calls(), new RegExp(`goal clerk send -f ${address} -t ${address} -a 1`))
 })
 
+test('wallet commands expose public data by default and transfer using the selected wallet', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  const sender = 'A'.repeat(58)
+  const recipient = 'B'.repeat(58)
+  f.mock('docker', shell`
+case "$*" in
+  info|ps\ *) exit 0;;
+  'compose version') exit 0;;
+  *'config --format json') cat "$5";;
+  *'ps --status running --services')
+    if [[ "$*" != *' -p test_beta '* || "$BETA_RUNNING" == true ]]; then printf 'algod\n'; fi;;
+  *'exec -T algod curl '*'/genesis') printf '{"devmode":%s}' "$DEV_MODE";;
+  *'exec -T algod goal wallet new '*) printf 'Created wallet alice\n';;
+  *'exec -T algod goal wallet rename -- alice alice-dev') printf 'Renamed wallet\n';;
+  *'exec -T algod goal account new '*) printf 'Created new account with address ${sender}\n';;
+  *'exec -T algod goal wallet list') printf 'Wallet: alice\n';;
+  *'exec -T algod goal account list '*)
+    printf '[online]\t${sender}\t${sender}\t1000000 microAlgos\n'
+    case "$*" in *--info) printf 'Minimum Balance:\t100000 microAlgos\n';; esac;;
+  *'exec -T algod goal account export '*) printf 'mock private mnemonic\n';;
+  *'exec -T algod goal clerk send '*) printf 'Sent 1 MicroAlgos from account ${sender}. Fee set to 1000\nTransaction confirmed\n';;
+  *'exec -T algod goal asset send '*) printf 'Issued transaction from account ${sender} (fee 1000)\nTransaction confirmed\n';;
+  *'exec -T algod sh -c '*) printf '{"amount":500000,"assets":[{"asset-id":7,"amount":3}]}';;
+  *) exit 90;;
+esac`)
+  const env = { DEV_MODE: 'true' }
+  assert.equal(f.run(['transfer', 'algorand', 'alpha', 'alice', sender, recipient, '-1'], env).code, 2)
+  assert.equal(f.calls(), '')
+
+  const denied = f.run(['wallet', 'key', 'alpha', 'alice', sender], { DEV_MODE: 'false' })
+  assert.equal(denied.code, 1)
+  assert.doesNotMatch(f.calls(), /account export/)
+  assert.deepEqual(f.run(['wallet', 'create', 'alpha', 'alice'], env), { code: 0, output: sender + '\n' })
+  assert.match(f.calls(), /wallet new --unencrypted --no-display-seed alice/)
+  assert.deepEqual(f.run(['wallet', 'rename', 'alpha', 'alice', 'alice-dev'], env),
+    { code: 0, output: 'Renamed wallet\n' })
+  assert.match(f.calls(), / -p test_alpha exec -T algod goal wallet rename -- alice alice-dev/)
+  const beforeInvalidRename = f.calls().length
+  assert.equal(f.run(['wallet', 'rename', 'alpha', 'unencrypted-default-wallet', 'faucet'], env).code, 2)
+  assert.equal(f.run(['wallet', 'rename', 'alpha', 'alice', '--help'], env).code, 2)
+  assert.equal(f.calls().length, beforeInvalidRename)
+  assert.match(f.run(['wallet', 'list', 'alpha'], env).output, /Wallet: alice/)
+  assert.match(f.run(['wallet', 'accounts', 'alpha', 'alice'], env).output, /1000000 microAlgos/)
+  assert.match(f.run(['wallet', 'accounts', 'alpha', 'alice', '--human'], env).output, /\t1 ALGO\n/)
+  const faucet = f.run(['wallet', 'faucet', 'alpha'], env)
+  assert.equal(faucet.code, 0, faucet.output)
+  assert.match(faucet.output, /1000000 microAlgos/)
+  assert.equal(f.run(['wallet', 'faucet', 'alpha', '--info'], env).code, 0)
+  assert.match(f.calls(), /account list --wallet=unencrypted-default-wallet --info/)
+  for (const flags of [['--info', '--human'], ['--human', '--info']]) {
+    const formatted = f.run(['wallet', 'faucet', 'alpha', ...flags], env)
+    assert.equal(formatted.code, 0, formatted.output)
+    assert.match(formatted.output, /Minimum Balance:\t0\.1 ALGO/)
+  }
+  assert.doesNotMatch(f.calls(), /account export/)
+  assert.equal(f.run(['wallet', 'faucet-key', 'alpha', 'invalid'], env).code, 2)
+  assert.match(f.run(['wallet', 'faucet-key', 'alpha', sender], env).output, /mock private mnemonic/)
+  assert.match(f.calls(), /account export --wallet=unencrypted-default-wallet --address=/)
+  assert.match(f.run(['wallet', 'balance', 'alpha', recipient], env).output, /500000 microALGO\nAsset 7: 3 base units/)
+  assert.deepEqual(f.run(['wallet', 'balance', 'alpha', recipient, '--human'], env),
+    { code: 0, output: '0.5 ALGO\nAsset 7: 3 base units\n' })
+  assert.deepEqual(f.run(['wallet', 'key', 'alpha', sender], env), { code: 0, output: 'mock private mnemonic\n' })
+  f.chain('beta')
+  assert.deepEqual(f.run(['wallet', 'key', sender], env), { code: 0, output: 'mock private mnemonic\n' })
+  const ambiguous = f.run(['wallet', 'key', sender], { ...env, BETA_RUNNING: 'true' })
+  assert.equal(ambiguous.code, 1, ambiguous.output)
+  assert.match(ambiguous.output, /Multiple LocalNets are running/)
+  const missing = f.run(['wallet', 'key', 'alpha', recipient], env)
+  assert.equal(missing.code, 1, missing.output)
+  assert.match(missing.output, /was not found in an accessible wallet/)
+  assert.match(f.run(['wallet', 'key', 'alpha', 'alice', sender], env).output, /mock private mnemonic/)
+  assert.equal(f.run(['wallet', 'fund', 'alpha', recipient, '500000'], env).code, 0)
+  assert.match(f.run(['wallet', 'fund', 'alpha', recipient, '1', '--human'], env).output,
+    /Sent 0\.000001 ALGO .*Fee set to 0\.001 ALGO/)
+  assert.equal(f.run(['transfer', 'algorand', 'alpha', 'alice', sender, recipient, '500000'], env).code, 0)
+  assert.equal(f.run(['transfer', 'algorand', 'alpha', 'alice', sender, recipient, '3', '--asset', '7'], env).code, 0)
+  assert.match(f.calls(), /clerk send --wallet=unencrypted-default-wallet/)
+  assert.match(f.calls(), /clerk send --wallet=alice/)
+  assert.match(f.calls(), /asset send --assetid=7 --wallet=alice/)
+
+  const multi = { ...env, BETA_RUNNING: 'true' }
+  assert.equal(f.run(['wallet', 'list'], multi).code, 1)
+  assert.equal(f.run(['use', 'algorand', 'beta'], multi).code, 0)
+  assert.deepEqual(f.run(['use', 'algorand'], multi), { code: 0, output: 'beta\n' })
+  assert.equal(f.run(['wallet', 'rename', 'alice', 'alice-dev'], multi).code, 0)
+  assert.match(f.calls(), / -p test_beta exec -T algod goal wallet rename -- alice alice-dev/)
+  assert.equal(f.run(['use', 'algorand', 'missing'], multi).code, 3)
+  assert.equal(f.run(['wallet', 'list'], multi).code, 0)
+  assert.equal(f.run(['wallet', 'create', 'alice'], multi).output, sender + '\n')
+  assert.equal(f.run(['wallet', 'accounts', 'alice'], multi).code, 0)
+  assert.equal(f.run(['wallet', 'add-account', 'alice'], multi).code, 0)
+  assert.equal(f.run(['wallet', 'faucet', '--info'], multi).code, 0)
+  assert.equal(f.run(['wallet', 'faucet-key', sender], multi).code, 0)
+  assert.equal(f.run(['wallet', 'key', sender], multi).code, 0)
+  assert.equal(f.run(['wallet', 'balance', recipient], multi).code, 0)
+  assert.equal(f.run(['wallet', 'fund', recipient, '10'], multi).code, 0)
+  assert.equal(f.run(['transfer', 'algorand', 'alice', sender, recipient, '10'], multi).code, 0)
+  assert.equal(f.run(['transfer', 'algorand', 'alice', sender, recipient, '3', '--asset', '7'], multi).code, 0)
+  assert.match(f.calls(), / -p test_beta exec -T algod goal asset send --assetid=7 /)
+  const beforeInferred = f.calls().length
+  assert.equal(f.run(['transfer', sender, recipient, '10'], multi).code, 0)
+  assert.equal(f.run(['transfer', sender, recipient, '3', '--chain', 'alpha', '--asset', '7'], multi).code, 0)
+  const humanTransfer = f.run(['transfer', sender, recipient, '3', '--human', '--chain', 'alpha', '--asset', '7'], multi)
+  assert.equal(humanTransfer.code, 0, humanTransfer.output)
+  assert.match(humanTransfer.output, /\(fee 0\.001 ALGO\)/)
+  assert.equal(f.run(['transfer', 'algorand', sender, recipient, '10'], multi).code, 0)
+  const inferred = f.calls().slice(beforeInferred)
+  assert.match(inferred, / -p test_beta exec -T algod goal clerk send --wallet=alice/)
+  assert.match(inferred, / -p test_alpha exec -T algod goal asset send --assetid=7 --wallet=alice/)
+  const beforeUnknown = f.calls().length
+  const unknown = f.run(['transfer', recipient, sender, '10'], multi)
+  assert.equal(unknown.code, 1, unknown.output)
+  assert.match(unknown.output, /was not found in an accessible wallet/)
+  assert.equal(f.run(['transfer', sender, recipient, '3', '--asset', '7', '--asset', '8'], multi).code, 2)
+  assert.equal(f.run(['transfer', 'alpha', sender, recipient, '10'], multi).code, 2)
+  assert.doesNotMatch(f.calls().slice(beforeUnknown), /goal (clerk|asset) send/)
+  const beforeOverride = f.calls().length
+  assert.equal(f.run(['wallet', 'list', 'alpha'], multi).code, 0)
+  assert.match(f.calls().slice(beforeOverride), / -p test_alpha exec -T algod goal wallet list/)
+  assert.equal(f.run(['use', 'algorand', '--clear'], multi).code, 0)
+  assert.equal(f.run(['wallet', 'list'], multi).code, 1)
+  assert.equal(f.run(['wallet', 'list'], env).code, 0)
+})
+
 test('a fresh legacy chain uses dynamic loopback ports without rewriting its config', t => {
   const f = fixture(t)
   const config = {

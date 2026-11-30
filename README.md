@@ -103,6 +103,62 @@ The default `health` skips stopped Minikube and inactive LocalNets. An explicit 
 
 Use `help wormhole`, `help algorand`, or `help troubleshoot` for a focused command list. Existing `chain` commands and the older `--all` flag on `start`, `stop`, and `restart` still work.
 
+## Develop with Algorand wallets
+
+Set an active chain once to omit its name from wallet and transfer commands. The selection is saved under `WHCTL_STATE` and shared across terminal sessions. Run `use algorand` to see the effective chain, or `use algorand --clear` to clear your selection. An explicit chain argument takes precedence. Without a selection, the CLI uses the only running LocalNet when there is exactly one.
+
+```sh
+./whctl.sh use algorand dev
+./whctl.sh wallet list
+./whctl.sh wallet faucet --info
+```
+
+LocalNet starts with funded accounts in its default faucet wallet. Use `wallet faucet` to list their public addresses, balances in microALGO, and online status. Add `--info` for minimum balances and details about assets and applications.
+
+```sh
+./whctl.sh wallet faucet dev
+./whctl.sh wallet faucet dev --info
+./whctl.sh wallet faucet-key dev ADDRESS
+```
+
+`faucet-key` displays the private mnemonic for the selected faucet account. The listing commands show public information.
+
+Use these commands on a running AlgoKit DevMode chain. `wallet create` creates an unencrypted development wallet and prints its first public address, so it can be used in a local registration test.
+
+```sh
+alice=$(./whctl.sh wallet create alice)
+bob=$(./whctl.sh wallet create bob)
+./whctl.sh wallet list
+./whctl.sh wallet accounts alice
+./whctl.sh wallet fund "$alice" 2000000
+./whctl.sh transfer "$alice" "$bob" 500000
+./whctl.sh wallet balance "$bob"
+```
+
+Transfers find the sending wallet by its public address. Use `--chain NAME` to override the active chain for a transfer. The older `transfer algorand …` syntax still works.
+
+ALGO amounts are integers in microALGO. For an Algorand Standard Asset (ASA), add `--asset ID` and use the asset's smallest unit. The receiving account must opt in first. On a devnet it can opt in by transferring zero units of that asset to itself.
+
+```sh
+./whctl.sh transfer "$bob" "$bob" 0 --asset "$ASSET_ID"
+./whctl.sh transfer "$alice" "$bob" 3 --asset "$ASSET_ID"
+./whctl.sh wallet balance "$bob"
+```
+
+Add `--human` to `wallet accounts`, `wallet balance`, `wallet faucet`, `wallet fund`, or `transfer` to display amounts like `0.5 ALGO` instead of `500000 microALGO`. ALGO inputs still use integer microALGO, and ASA amounts stay in base units.
+
+```sh
+./whctl.sh wallet balance "$bob" --human
+./whctl.sh wallet faucet --info --human
+./whctl.sh transfer "$alice" "$bob" 500000 --human
+```
+
+Run `./whctl.sh wallet rename alice alice-dev` to rename a wallet on the active LocalNet. To select another chain, run `./whctl.sh wallet rename dev alice alice-dev`. Renaming preserves the wallet's existing addresses, keys, and balances. The built-in faucet wallet name is reserved.
+
+Use `wallet add-account alice` to generate another address in a wallet. To display one account's private mnemonic, run `wallet key "$alice"`. The command finds the wallet by address on the active chain. Use `wallet key dev "$alice"` to select a different chain, or `wallet key dev alice "$alice"` to specify its wallet too.
+
+Treat the mnemonic as the private key and keep it out of application logs. These commands use local unencrypted development wallets. For a production registration flow, choose a separate signing and custody model. [Algorand account creation and key management](https://dev.algorand.co/concepts/accounts/create/)
+
 ## Configuration
 
 | Variable | Default |
