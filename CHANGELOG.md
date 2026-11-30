@@ -21,6 +21,8 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 
 ### Fixed
 
+- Bulk cleanup ignores retired AlgoKit directories with names outside the LocalNet naming rules, so stopped devnets can still be removed.
+
 - Bulk health checks now visit every LocalNet even when a Compose command reads standard input.
 - Reset and delete accept approved bind mounts from AlgoKit's templates and retain project and mount checks.
 - Background Tilt releases inherited chain locks so further commands can run after `reset all`.

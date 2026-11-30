@@ -72,6 +72,7 @@ case "$1" in
   ps) exit "\${IDENTITY_EXIT:-0}";;
   network)
     case "$2" in
+      ls) exit 0;;
       inspect)
         if [[ "$3" == --format ]]; then printf 'bridge\n'
         else printf '[{"IPAM":{"Config":[{"Subnet":"172.20.0.0/16","Gateway":"172.20.0.1"}]},"Containers":{"peer":{"IPv4Address":"172.20.0.2/16"}}}]\n'; fi;;
@@ -408,6 +409,22 @@ esac`)
   assert.match(result.output, /Keeping Docker network 'with-codex'/)
   assert.equal(f.calls().match(/^docker network rm empty-id$/gm)?.length, 1)
   assert.doesNotMatch(f.calls(), /network rm occupied-id|prune/)
+})
+
+test('clean tears down stopped chains even when retired directories sort last', t => {
+  const f = fixture(t)
+  const active = f.chain('alpha')
+  const retired = f.chain('zz.retired-20261126')
+  dockerMock(f)
+  f.mock('ss', 'exit 0')
+  f.mock('pgrep', 'exit 1')
+  f.mock('minikube', '[[ "$*" == "delete -p test-profile" ]]')
+  const result = f.run(['clean', '--yes'], { RUNNING: '' })
+  assert.equal(result.code, 0, result.output)
+  assert.match(f.calls(), /^minikube delete -p test-profile$/m)
+  assert.match(f.calls(), /-p test_alpha down --volumes/)
+  assert.throws(() => readFileSync(join(active, 'compose.yml')), { code: 'ENOENT' })
+  assert.doesNotThrow(() => readFileSync(join(retired, 'compose.yml')))
 })
 
 test('delete accepts AlgoKit template mounts and rejects unexpected writable mounts', t => {

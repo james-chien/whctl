@@ -61,7 +61,7 @@ chain_names() {
     base="${dir##*/}"
     if [[ "$base" == sandbox ]]; then name=sandbox
     else name="${base#sandbox_}"; fi
-    valid_name "$name" && printf '%s\n' "$name"
+    if valid_name "$name"; then printf '%s\n' "$name"; fi
   done | LC_ALL=C sort -u
 }
 find_compose() {
@@ -660,7 +660,7 @@ chain_destroy_many() {
   local action="$1" selector="$2" name names include_wormhole="${3:-0}"
   [[ ! -L "$ALGOKIT_HOME" ]] || { fail 'AlgoKit config root is a symlink'; return 1; }
   if [[ "$selector" != --all ]]; then chain_destroy_one "$selector" "$action"; return $?; fi
-  names=$(chain_names) || return 1
+  names=$(chain_names) || { fail "Could not list AlgoKit LocalNets in '$ALGOKIT_HOME'"; return 1; }
   while IFS= read -r name; do
     [[ -n "$name" ]] || continue
     chain_destroy_preflight "$name" "$action" || return 1
@@ -1188,6 +1188,7 @@ clean_devnets() {
 }
 clean() {
   [[ $# -eq 1 && "$1" == --yes ]] || { usage 'Usage: clean --yes (deletes local devnet data)'; return 2; }
+  info "Cleaning Minikube profile '$PROFILE' and AlgoKit LocalNets in '$ALGOKIT_HOME'"
   with_chain_lock clean_devnets
 }
 
