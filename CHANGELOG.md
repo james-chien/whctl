@@ -6,6 +6,8 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 
 ### Added
 
+- `whctl help networking` groups `network`, `ports`, and `share` in a dedicated section of `whctl help`.
+- `create algorand NAME --network NETWORK` creates or reuses a Docker bridge for a LocalNet's RPC containers. `share NAME --network NETWORK` switches bridges and saves the choice for future starts.
 - `wallet rename [CHAIN] OLD_NAME NEW_NAME` renames a LocalNet wallet while keeping its accounts.
 
 - `use algorand CHAIN` saves an active LocalNet so wallet and transfer commands can omit the chain name.
@@ -25,7 +27,7 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 
 - `wallet key ADDRESS` finds the wallet automatically when one LocalNet is running. Specify `wallet key CHAIN ADDRESS` when working with multiple chains.
 
-- The default help is a short quick start with separate topic pages. Manage a named Algorand chain with the same verbs as Wormhole, for example `start algorand NAME`. Existing commands remain available.
+- `whctl help`, `-h`, and `--help` now list all commands. The `help all` subcommand was removed. Running `whctl` alone shows the quick start. Manage a named Algorand chain with the same verbs as Wormhole, for example `start algorand NAME`.
 - Use the same `wormhole`, `algorand`, and `all` targets for lifecycle commands. Status and health can focus on one environment. The help groups common workflows separately from advanced controls.
 - Use `reset` to clear data and restart, or `remove` to tear down. `remove all` also removes unused managed Docker bridges. The original `delete` and `clean` commands remain compatible.
 - Interactive confirmation for cleanup, reset, deletion, Tilt teardown, and replacement of installed executables. Use `--yes` to explicitly confirm in automation.
@@ -35,6 +37,10 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 - Chain listing checks Docker and Compose availability once per listing. The CLI explains that Docker-assigned ports can change after restarting containers.
 
 ### Fixed
+
+- Failed Docker network switches now roll back new attachments if connecting or saving fails. If removing old connections fails, retry the same command to finish cleanup.
+- Bulk operations and Compose identity checks keep discovery input separate from subprocess stdin so commands cannot skip later chains or containers.
+- whctl refuses to initialize a symlinked state directory or read a symlinked Docker network setting.
 
 - Bulk cleanup ignores retired AlgoKit directories with names outside the LocalNet naming rules, so stopped devnets can still be removed.
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -71,21 +71,30 @@ function fixture(t: TestContext) {
 function dockerMock(f: ReturnType<typeof fixture>) {
   f.mock('docker', shell`
 case "$1" in
-  info) exit 0;;
+  info) if [[ "$DRAIN_STDIN" == yes ]]; then cat >/dev/null; fi; exit 0;;
   ps) exit "\${IDENTITY_EXIT:-0}";;
   network)
     case "$2" in
       ls) exit 0;;
       inspect)
-        if [[ "$3" == --format ]]; then printf 'bridge\n'
+        if [[ "\${@: -1}" == "$MISSING_NETWORK" && ! -f "$MOCK_LOG.created" ]]; then exit 1; fi
+        if [[ "$3" == --format ]]; then printf '%s %s\n' "\${@: -1}" "\${DRIVER:-bridge}"
         else printf '[{"IPAM":{"Config":[{"Subnet":"172.20.0.0/16","Gateway":"172.20.0.1"}]},"Containers":{"peer":{"IPv4Address":"172.20.0.2/16"}}}]\n'; fi;;
-      connect) touch "$MOCK_LOG.shared.\${@: -1}";;
+      create) touch "$MOCK_LOG.created";;
+      disconnect)
+        [[ -z "$DISCONNECT_EXIT" ]] || exit "$DISCONNECT_EXIT"
+        rm -f "$MOCK_LOG.shared.$4";;
+      connect)
+        [[ -z "$CONNECT_EXIT" ]] || exit "$CONNECT_EXIT"
+        [[ "$FAIL_CONTAINER" != "\${@: -1}" ]] || exit 1
+        touch "$MOCK_LOG.shared.\${@: -1}";;
       *) exit 90;;
     esac;;
   inspect)
     case "$*" in
       *'name.minikube.sigs.k8s.io'*) printf 'test-profile\ndevnet-test\n';;
-      *'{{if index'*) if [[ -f "$MOCK_LOG.shared.\${@: -1}" ]]; then printf 'yes\n'; fi;;
+      *'{{json .NetworkSettings.Networks}}'*) printf '%s\n' "$NETWORKS" | sed 's/^$/{}/';;
+      *'{{if index'*) if [[ "$ALREADY_CONNECTED" == "\${@: -1}" || -f "$MOCK_LOG.shared.\${@: -1}" ]]; then printf 'yes\n'; fi;;
       *'{{.IPAddress}}'*) printf '172.20.0.3\n';;
       *) exit 90;;
     esac;;
@@ -98,7 +107,7 @@ case "$1" in
     shift 2
     [[ "$1" != -p ]] || shift 2
     case "$*" in
-      'config --format json') cat "$file";;
+      'config --format json') if [[ -n "$GENERATED_CONFIG" ]]; then echo "$GENERATED_CONFIG"; else cat "$file"; fi;;
       'config --services') printf 'algod\n';;
       'ps -a') printf 'algod test container\n';;
       'ps -a --services')
@@ -106,6 +115,7 @@ case "$1" in
         exit "\${PS_EXIT:-0}";;
       'ps --status running --services')
         printf '%s\n' "\${RUNNING-algod}" | sed '/^$/d';;
+      'ps -a -q indexer') printf 'cd1234567890\n';;
       'ps -a -q algod') printf 'ab1234567890\n';;
       'port algod 8080') printf '%s\n' "\${ENDPOINT:-127.0.0.1:32101}";;
       'port algod 7833') printf '127.0.0.1:32102\n';;
@@ -125,6 +135,9 @@ test('CLI rejects invalid arguments before contacting services', t => {
   assert.equal(f.run(['help']).code, 0)
   for (const args of [
     ['status', 'extra'], ['start', 'extra'], ['health', 'extra'], ['verify-network', 'extra'], ['chain', 'create', '../other'],
+    ['create', 'algorand', 'alpha', '--network'], ['share', '--all', '--network', 'foo'],
+    ['create', 'algorand', 'alpha', '--network', 'host'], ['share', 'alpha', '--network', '../bad'],
+    ['create', 'algorand', 'alpha', '--network', 'a', '--network', 'b'],
     ['delete', 'all'], ['devnet-down'], ['chain', 'reset', 'alpha'],
   ]) {
     assert.equal(f.run(args).code, 2, args.join(' '))
@@ -133,7 +146,7 @@ test('CLI rejects invalid arguments before contacting services', t => {
   assert.equal(f.calls(), '')
 })
 
-test('default help is a quick start and detailed commands are organized by topic', t => {
+test('bare invocation shows a quick start and help lists all commands by topic', t => {
   const f = fixture(t)
   const quick = f.run([])
   assert.equal(quick.code, 0, quick.output)
@@ -142,8 +155,28 @@ test('default help is a quick start and detailed commands are organized by topic
   assert.ok(quick.output.trim().split('\n').length <= 12)
   assert.match(f.run(['help', 'wormhole']).output, /remove wormhole/)
   assert.match(f.run(['help', 'algorand']).output, /wait algorand NAME/)
-  assert.match(f.run(['help', 'troubleshoot']).output, /diagnostics/)
-  assert.match(f.run(['help', 'all']).output, /WORMHOLE[\s\S]*ALGORAND[\s\S]*TROUBLESHOOTING/)
+  assert.match(quick.output, /networking/)
+  const networking = f.run(['help', 'networking'])
+  assert.equal(networking.code, 0, networking.output)
+  assert.match(networking.output, /^NETWORKING$/m)
+  assert.match(networking.output, /^  network +/m)
+  assert.match(networking.output, /^  ports \[NAME\]/m)
+  assert.match(networking.output, /^  share \[NAME\|--all\]/m)
+  assert.match(networking.output, /^  share NAME --network NETWORK/m)
+  const troubleshooting = f.run(['help', 'troubleshoot']).output
+  assert.match(troubleshooting, /diagnostics/)
+  assert.doesNotMatch(troubleshooting, /^  (network|ports|share) /m)
+  assert.deepEqual(f.run(['help', 'quick']), quick)
+  const full = f.run(['help'])
+  assert.equal(full.code, 0, full.output)
+  assert.equal(f.run(['help', 'all']).code, 2)
+  for (const args of [['--help'], ['-h']]) {
+    assert.deepEqual(f.run(args), full)
+  }
+  for (const command of ['dashboard', 'describe', 'verify-network', 'chain preflight', 'chain partkeys', 'watch']) {
+    assert.ok(full.output.includes(command), command)
+  }
+  assert.match(full.output, /WORMHOLE[\s\S]*ALGORAND[\s\S]*NETWORKING[\s\S]*TROUBLESHOOTING/)
 })
 
 test('a copy of whctl.sh runs and installs from a directory with no companion files', t => {
@@ -152,9 +185,9 @@ test('a copy of whctl.sh runs and installs from a directory with no companion fi
   mkdirSync(dir)
   const copy = join(dir, 'whctl')
   copyFileSync(script, copy)
-  const help = f.run(['help', 'all'], {}, copy)
+  const help = f.run(['help'], {}, copy)
   assert.equal(help.code, 0, help.output)
-  assert.deepEqual(help, f.run(['help', 'all']))
+  assert.deepEqual(help, f.run(['help']))
 
   const installed = join(f.root, '.local', 'bin', 'whctl')
   const result = f.run(['install'], {}, copy)
@@ -269,6 +302,144 @@ test('chain start attaches its RPC container and prints Codex and pod endpoints'
   assert.match(f.calls(), /docker network connect --gw-priority -1 --alias alpha-algod devnet-test ab1234567890/)
   assert.equal(f.run(['share', 'alpha'], env).code, 0)
   assert.equal(f.calls().match(/^docker network connect /gm)?.length, 1)
+})
+
+test('create saves a new Docker bridge before deferred startup and reuses it', t => {
+  const f = fixture(t)
+  dockerMock(f)
+  f.mock('algokit', 'exit 0')
+  const core = join(f.root, 'algokit/core')
+  mkdirSync(core, { recursive: true })
+  writeFileSync(join(core, 'sandbox.py'), `
+def get_docker_compose_yml(name):
+    return "name: " + name + "\\nports:\\n" + "".join(f"- {p}:{p}\\n" for p in [8080,7833,8980,9392])
+def get_algod_network_template(): return '{"NetworkName":"test"}'
+def get_conduit_yaml(): return ""
+def get_config_json(): return "{}"
+`)
+  const env = {
+    PYTHONPATH: f.root, MISSING_NETWORK: 'Team_net.1', WHCTL_SHARED_NETWORK: 'devnet-test',
+    GENERATED_CONFIG: JSON.stringify({ name: 'algokit_sandbox_alpha',
+      services: { algod: { ports: [{ target: 8080, host_ip: '127.0.0.1' }] } } }),
+  }
+  const result = f.run(['create', 'algorand', 'alpha', '--no-start', '--network', 'Team_net.1'], env)
+  assert.equal(result.code, 0, result.output)
+  assert.match(f.calls(), /^docker network create --driver bridge Team_net\.1$/m)
+  assert.doesNotMatch(f.calls(), /network connect|up -d/)
+  const start = f.run(['start', 'algorand', 'alpha'], env)
+  assert.equal(start.code, 0, start.output)
+  assert.match(f.calls(), /--alias alpha-algod Team_net\.1 ab1234567890/)
+  assert.equal(f.calls().match(/^docker network create /gm)?.length, 1)
+  assert.doesNotMatch(f.calls(), /name.minikube/)
+})
+
+test('switching bridges preserves other attachments and waits for a successful connect', t => {
+  const f = fixture(t)
+  f.chain('alpha', {
+    name: 'test_alpha', networks: { default: { name: 'test_alpha_default' } },
+    services: { algod: { ports: [{ target: 8080 }, { target: 7833 }] } },
+  })
+  dockerMock(f)
+  const endpoint = { Aliases: ['alpha-algod'], GwPriority: -1 }
+  const env = { NETWORKS: JSON.stringify({
+    old: endpoint, test_alpha_default: endpoint, unrelated: { GwPriority: -1 },
+  }), WHCTL_SHARED_NETWORK: 'devnet-test' }
+  const args = ['share', 'alpha', '--network', 'existing']
+  assert.equal(f.run(args, { ...env, IDENTITY_EXIT: '1' }).code, 1)
+  assert.doesNotMatch(f.calls(), /^docker network /m)
+  assert.equal(f.run(args, { ...env, DRIVER: 'overlay' }).code, 1)
+  assert.doesNotMatch(f.calls(), /^docker network connect /m)
+  assert.equal(f.run(args, { ...env, CONNECT_EXIT: '1' }).code, 1)
+  assert.doesNotMatch(f.calls(), /^docker network disconnect /m)
+  const result = f.run(args, env)
+  assert.equal(result.code, 0, result.output)
+  assert.match(f.calls(), /--alias alpha-algod existing ab1234567890/)
+  assert.deepEqual(f.calls().match(/^docker network disconnect .*$/gm), ['docker network disconnect old ab1234567890'])
+  assert.doesNotMatch(f.calls(), /network (create|rm)|name.minikube/)
+  const restart = f.run(['restart', 'algorand', 'alpha'], { WHCTL_SHARED_NETWORK: 'devnet-test' })
+  assert.equal(restart.code, 0, restart.output)
+  assert.match(restart.output, /Shared Docker network: existing/)
+})
+
+test('an incomplete network switch rolls back only the new connections', t => {
+  const f = fixture(t)
+  const dir = f.chain('alpha', {
+    name: 'test_alpha',
+    services: { algod: { ports: [{ target: 8080 }] }, indexer: { ports: [{ target: 8980 }] } },
+  })
+  dockerMock(f)
+  const saved = join(dir, '.whctl-network')
+  writeFileSync(saved, 'original\n')
+  const args = ['share', 'alpha', '--network', 'replacement']
+  const env = { FAIL_CONTAINER: 'cd1234567890', NETWORKS: JSON.stringify({
+    original: { Aliases: ['alpha-algod'], GwPriority: -1 },
+  }) }
+  const failed = f.run(args, env)
+  assert.equal(failed.code, 1)
+  assert.doesNotMatch(failed.output, /from Docker:/)
+  assert.match(f.calls(), /--alias alpha-indexer replacement cd1234567890/)
+  assert.equal(readFileSync(saved, 'utf8'), 'original\n')
+  assert.equal(f.run(args, { ...env, ALREADY_CONNECTED: 'ab1234567890' }).code, 1)
+  assert.deepEqual(f.calls().match(/^docker network disconnect .*$/gm), [
+    'docker network disconnect replacement ab1234567890',
+  ])
+})
+
+test('a failed save undoes the new connection and preserves the old bridge', t => {
+  const f = fixture(t)
+  const dir = f.chain('alpha')
+  dockerMock(f)
+  f.mock('mv', 'exit 1')
+  writeFileSync(join(dir, '.whctl-network'), 'original\n')
+  const result = f.run(['share', 'alpha', '--network', 'newbridge'], {
+    NETWORKS: JSON.stringify({ original: { Aliases: ['alpha-algod'], GwPriority: -1 } }),
+  })
+  assert.equal(result.code, 1)
+  assert.match(f.calls(), /network disconnect newbridge ab1234567890/)
+  assert.doesNotMatch(f.calls(), /network disconnect original/)
+  assert.equal(readFileSync(join(dir, '.whctl-network'), 'utf8'), 'original\n')
+})
+
+test('failed cleanup keeps the new setting and retries without reconnecting', t => {
+  const f = fixture(t)
+  const dir = f.chain('alpha')
+  dockerMock(f)
+  const args = ['share', 'alpha', '--network', 'replacement']
+  const env = { NETWORKS: JSON.stringify({
+    original: { Aliases: ['alpha-algod'], GwPriority: -1 },
+  }) }
+  const failed = f.run(args, { ...env, DISCONNECT_EXIT: '1' })
+  assert.equal(failed.code, 1)
+  assert.match(failed.output, /Retry 'whctl share alpha --network replacement'/)
+  assert.equal(readFileSync(join(dir, '.whctl-network'), 'utf8'), 'replacement\n')
+  assert.equal(f.run(args, env).code, 0)
+  assert.equal(f.calls().match(/^docker network connect /gm)?.length, 1)
+  assert.equal(f.calls().match(/^docker network disconnect original /gm)?.length, 2)
+  assert.doesNotMatch(f.calls(), /network disconnect replacement/)
+})
+
+test('automatic sharing rejects symlinked network settings', t => {
+  const f = fixture(t)
+  const dir = f.chain('alpha')
+  dockerMock(f)
+  const other = join(f.root, 'other')
+  writeFileSync(other, 'unexpected\n')
+  symlinkSync(other, join(dir, '.whctl-network'))
+  const result = f.run(['share', 'alpha'], { WHCTL_SHARED_NETWORK: 'devnet-test' })
+  assert.equal(result.code, 1)
+  assert.match(result.output, /Unsafe Docker network setting/)
+  assert.doesNotMatch(f.calls(), /^docker network /m)
+})
+
+test('a stopped chain switches on its next start', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  dockerMock(f)
+  const result = f.run(['share', 'alpha', '--network', 'later'], { RUNNING: '' })
+  assert.equal(result.code, 0, result.output)
+  assert.doesNotMatch(f.calls(), /network (connect|disconnect)/)
+  assert.equal(f.run(['start', 'algorand', 'alpha'], { RUNNING: '', WHCTL_SHARED_NETWORK: 'devnet-test' }).code, 0)
+  assert.match(f.calls(), /--alias alpha-algod later ab1234567890/)
 })
 
 test('Wormhole setup publishes shared endpoints in the configured namespace', t => {
@@ -585,7 +756,7 @@ test('delete all checks every chain before deleting the cluster or any chain', t
   })
   dockerMock(f)
   f.mock('minikube', 'exit 0')
-  const result = f.run(['delete', 'all', '--yes'])
+  const result = f.run(['delete', 'all', '--yes'], { DRAIN_STDIN: 'yes' })
   assert.equal(result.code, 1)
   assert.match(result.output, /Unsafe shared network/)
   assert.doesNotMatch(f.calls(), /minikube delete| down --volumes/)

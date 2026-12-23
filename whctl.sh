@@ -37,8 +37,15 @@ confirm_action() {
 have() { command -v "$1" >/dev/null 2>&1; }
 need() { have "$1" || fail "Missing command: $1"; }
 valid_name() { [[ "$1" =~ ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
+valid_bridge() {
+  [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ && "$1" != bridge && "$1" != host && "$1" != none ]]
+}
 valid_path() { [[ "$1" != *$'\t'* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]; }
-init_state() { mkdir -p -m 700 -- "$STATE" && chmod 700 -- "$STATE"; }
+init_state() {
+  # umask 077 protects newly created directories. Never chmod a symlink target.
+  [[ ! -L "$STATE" ]] || { fail "State directory is a symlink: $STATE"; return 1; }
+  mkdir -p -- "$STATE" && chmod 700 -- "$STATE"
+}
 validate_env() {
   valid_name "$PROFILE" && valid_name "$NAMESPACE" || { usage 'Invalid Minikube profile/namespace'; return 2; }
   valid_path "$REPO" && valid_path "$STATE" && valid_path "$ALGOKIT_HOME" || { usage 'Paths must not contain tabs/newlines'; return 2; }
@@ -65,7 +72,8 @@ require_cluster() {
 exists() { ns get "$1" -o name >/dev/null 2>&1; }
 
 # --- AlgoKit Compose discovery and preflight ---
-# --- AlgoKit discovery: no registry, no ownership of Wormhole K8s resources. ---
+# Discovery loops read on fd 8 so Docker and other commands can never consume
+# subsequent names or IDs via stdin. Nested loops restore the outer descriptor.
 chain_names() {
   local dir base name
   [[ -d "$ALGOKIT_HOME" ]] || return 0
@@ -122,28 +130,31 @@ check_identity() {
   local id working expected ids
   expected=$(cd -- "$CHAIN_DIR" && pwd -P) || return 1
   ids=$(docker ps -a --filter "label=com.docker.compose.project=$CHAIN_PROJECT" --format '{{.ID}}') || return 1
-  while IFS= read -r id; do
+  while IFS= read -r -u 8 id; do
     [[ -n "$id" ]] || continue
     working=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$id" 2>/dev/null) || return 1
     [[ "$working" == "$expected" ]] || {
       fail "Project '$CHAIN_PROJECT' contains container $id from '$working'; refusing takeover"; return 3;
     }
-  done <<< "$ids"
+  done 8<<< "$ids"
   # Also catch a project created by AlgoKit with an explicit -p name that
   # differs from the name inferred from its Compose configuration.
   local other_project
   ids=$(docker ps -a --filter "label=com.docker.compose.project.working_dir=$expected" --format '{{.ID}}') || return 1
-  while IFS= read -r id; do
+  while IFS= read -r -u 8 id; do
     [[ -n "$id" ]] || continue
     other_project=$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' "$id" 2>/dev/null) || return 1
     [[ "$other_project" == "$CHAIN_PROJECT" ]] || {
       fail "Config directory already belongs to Compose project '$other_project' (expected '$CHAIN_PROJECT')"; return 3;
     }
-  done <<< "$ids"
+  done 8<<< "$ids"
 }
 check_unique_project() {
   local other old_dir old_file old_project
-  for other in $(chain_names); do
+  local names
+  names=$(chain_names) || return 1
+  while IFS= read -r -u 8 other; do
+    [[ -n "$other" ]] || continue
     [[ "$other" != "$CHAIN_NAME" ]] || continue
     if [[ "$other" == sandbox ]]; then old_dir="$ALGOKIT_HOME/sandbox"
     else old_dir="$ALGOKIT_HOME/sandbox_$other"; fi
@@ -153,7 +164,7 @@ check_unique_project() {
     [[ "$old_project" != "$CHAIN_PROJECT" ]] || {
       fail "'$CHAIN_NAME' and '$other' share Compose project '$CHAIN_PROJECT'; unsafe to manage independently"; return 3;
     }
-  done
+  done 8<<< "$names"
 }
 chain_state() {
   local expected present running
@@ -257,8 +268,8 @@ algokit_python() {
 # Creates only a NEW named AlgoKit LocalNet. Uses AlgoKit's installed template
 # functions; never copies a live ledger or resets an existing Docker project.
 chain_create_one() (
-  local name="$1" no_start="$2" py target temp project ids
-  valid_name "$name" || { usage 'Usage: create algorand NAME [--no-start] (lowercase names)'; return 2; }
+  local name="$1" no_start="$2" network="$3" py target temp project ids
+  valid_name "$name" || { usage 'Usage: create algorand NAME [--network NETWORK] [--no-start] (lowercase names)'; return 2; }
   case "$name" in sandbox|algorand|guardian|spy|eth-devnet)
     fail "Reserved chain name: $name"; return 3;; esac
   target="$ALGOKIT_HOME/sandbox_$name"
@@ -266,7 +277,7 @@ chain_create_one() (
   require_compose && need algokit && need mktemp && need mv || return 1
   py=$(algokit_python) || return 1
   [[ ! -L "$ALGOKIT_HOME" ]] || { fail 'AlgoKit config root must not be a symlink'; return 3; }
-  mkdir -p -m 700 -- "$ALGOKIT_HOME" || return 1
+  mkdir -p -- "$ALGOKIT_HOME" || return 1
   project="algokit_sandbox_$name"
   ids=$(docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.ID}}') || return 1
   if [[ -n "$ids" ]]; then
@@ -275,7 +286,7 @@ chain_create_one() (
   temp=$(mktemp -d "$ALGOKIT_HOME/.whctl-create-$name.XXXXXX") || return 1
   trap '[[ ! -d "$temp" ]] || rm -rf -- "$temp"' EXIT
   info "Generating independent AlgoKit LocalNet '$name' (no existing containers touched)"
-  "$py" - "$temp" "$name" <<'PYALGOKIT'
+  if ! "$py" - "$temp" "$name" <<'PYALGOKIT'
 from pathlib import Path
 import re
 import secrets
@@ -323,7 +334,10 @@ for filename, content in files.items():
         path.chmod(0o644)
 (target / "goal_mount").mkdir(mode=0o700)
 PYALGOKIT
-  if (( $? != 0 )); then fail "AlgoKit template generation failed; '$name' not created"; return 1; fi
+  then
+    fail "AlgoKit template generation failed; '$name' not created"
+    return 1
+  fi
   # Validate the effective configuration before publishing the directory.
   docker compose --project-directory "$temp" -f "$temp/docker-compose.yml" config --format json |
     python3 -c '
@@ -338,6 +352,11 @@ if c["name"] != sys.argv[1] or not ports or any(
     fail 'Generated Compose config rejected; no chain created'; return 1;
   }
   [[ ! -e "$target" && ! -L "$target" ]] || { fail 'Target appeared during generation; refusing overwrite'; return 3; }
+  if [[ -n "$network" ]]; then
+    SHARED_NETWORK="$network"
+    ensure_shared_network custom || return 1
+    printf '%s\n' "$network" > "$temp/.whctl-network" || return 1
+  fi
   mv -nT -- "$temp" "$target" || return 1
   [[ ! -d "$temp" ]] || { fail 'Target appeared during generation; refusing overwrite'; return 3; }
   trap - EXIT
@@ -426,17 +445,18 @@ chain_restart_one() {
 }
 with_chain_lock() {
   init_state && need flock || return 1
-  ( flock -x 9 || exit 1; "$@" ) 9>"$STATE/chain-operations.lock"
+  # Opening in append mode avoids truncating an existing lock file.
+  ( flock -x 9 || exit 1; "$@" ) 9>>"$STATE/chain-operations.lock"
 }
 chain_each() {
   local action="$1" selector="${2:-}" name bad=0 count=0
   [[ -n "$selector" ]] || { usage "Usage: chain $action NAME|--all"; return 2; }
   if [[ "$selector" == --all ]]; then
-    while IFS= read -r name; do
+    while IFS= read -r -u 8 name; do
       [[ -n "$name" ]] || continue
       ((count+=1))
       with_chain_lock "chain_${action}_one" "$name" || bad=1
-    done < <(chain_names)
+    done 8< <(chain_names)
     (( count )) || warn 'No AlgoKit LocalNet configurations found.'
     (( bad == 0 ))
   else with_chain_lock "chain_${action}_one" "$selector"; fi
@@ -462,13 +482,15 @@ select_shared_network() {
   fi
 }
 ensure_shared_network() {
-  local driver
-  if ! driver=$(docker network inspect --format '{{.Driver}}' "$SHARED_NETWORK" 2>/dev/null); then
-    docker network create --driver bridge --label "io.whctl.profile=$PROFILE" "$SHARED_NETWORK" >/dev/null ||
+  local details
+  local -a labels=()
+  if [[ "${1:-}" != custom ]]; then labels=(--label "io.whctl.profile=$PROFILE"); fi
+  if ! details=$(docker network inspect --format '{{.Name}} {{.Driver}}' "$SHARED_NETWORK" 2>/dev/null); then
+    docker network create --driver bridge "${labels[@]}" "$SHARED_NETWORK" >/dev/null ||
       docker network inspect "$SHARED_NETWORK" >/dev/null || return 1
-    driver=$(docker network inspect --format '{{.Driver}}' "$SHARED_NETWORK") || return 1
+    details=$(docker network inspect --format '{{.Name}} {{.Driver}}' "$SHARED_NETWORK") || return 1
   fi
-  [[ "$driver" == bridge ]] || fail "Docker network '$SHARED_NETWORK' must use the bridge driver"
+  [[ "$details" == "$SHARED_NETWORK bridge" ]] || fail "Docker network '$SHARED_NETWORK' must be a named bridge (use its name, not an ID)"
 }
 free_minikube_ip() {
   docker network inspect "$SHARED_NETWORK" | python3 -c '
@@ -495,23 +517,81 @@ shared_ip() {
   docker inspect --type container --format "{{with index .NetworkSettings.Networks \"$SHARED_NETWORK\"}}{{.IPAddress}}{{end}}" "$1"
 }
 attach_shared_network() {
-  local container="$1" alias="$2" attached
-  attached=$(docker inspect --type container --format "{{if index .NetworkSettings.Networks \"$SHARED_NETWORK\"}}yes{{end}}" "$container") ||
-    return 1
-  [[ "$attached" == yes ]] && return 0
-  # Keep the existing default route for Compose containers.
-  docker network connect --gw-priority -1 --alias "$alias" "$SHARED_NETWORK" "$container"
+  local container="$1" alias="$2" attached error attempt
+  local attempts=30
+  local -n connected="$3"
+  for ((attempt=1; attempt<=attempts; attempt++)); do
+    attached=$(docker inspect --type container --format "{{if index .NetworkSettings.Networks \"$SHARED_NETWORK\"}}yes{{end}}" "$container") ||
+      return 1
+    [[ "$attached" == yes ]] && return 0
+    # Keep Compose's default route. The indexer can restart while its DB initializes.
+    if error=$(docker network connect --gw-priority -1 --alias "$alias" "$SHARED_NETWORK" "$container" 2>&1); then
+      connected+=("$container")
+      return 0
+    fi
+    if [[ "$error" != *"network sandbox for container "*" not found"* || "$attempt" == "$attempts" ]]; then
+      fail "Cannot attach $container to '$SHARED_NETWORK': $error"
+      return 1
+    fi
+    sleep 1
+  done
 }
 show_shared_network() {
   info "Shared Docker network: $SHARED_NETWORK"
   say "  Start Codex: docker run --network $SHARED_NETWORK CODEX_IMAGE"
   say "  Attach an existing container: docker network connect $SHARED_NETWORK CONTAINER_NAME"
 }
-share_prepared_chain() {
-  [[ -n "$SHARED_NETWORK" ]] || return 0
-  local kind route service target container address alias
-  select_shared_network && ensure_shared_network || return 1
-  show_shared_network
+save_chain_network() {
+  local temp
+  temp=$(mktemp "$CHAIN_DIR/.whctl-network.XXXXXX") || return 1
+  if ! printf '%s\n' "$1" > "$temp" || ! mv -fT -- "$temp" "$CHAIN_DIR/.whctl-network"; then
+    rm -f -- "$temp"
+    fail "Could not save the Docker network for '$CHAIN_NAME'"
+    return 1
+  fi
+}
+# Only retire secondary endpoints bearing whctl's alias and gateway priority.
+# Compose-managed networks and unrelated manual attachments must stay intact.
+previous_chain_networks() {
+  docker inspect --type container --format '{{json .NetworkSettings.Networks}}' "$1" |
+    python3 -c '
+import json,sys
+alias, current = sys.argv[1:]
+managed = {n.get("name") for n in (json.load(open(3)).get("networks") or {}).values()}
+for name, endpoint in json.load(sys.stdin).items():
+    if (name != current and name not in managed and endpoint.get("GwPriority") == -1
+            and alias in (endpoint.get("Aliases") or [])):
+        print(name)
+' "$2" "$SHARED_NETWORK" 3<<< "$CHAIN_CONFIG"
+}
+rollback_connections() {
+  local id
+  for id in "${new_connections[@]}"; do
+    docker network disconnect "$SHARED_NETWORK" "$id" ||
+      warn "Could not undo the new connection for $id on '$SHARED_NETWORK'"
+  done
+}
+share_prepared_chain() (
+  local requested="${1:-}" saved="$CHAIN_DIR/.whctl-network" custom=0
+  local SHARED_NETWORK="$SHARED_NETWORK" kind route service target container address alias old networks i
+  local -a endpoints=() new_connections=() detach_networks=() detach_containers=()
+  local -A seen=()
+  [[ -n "$requested" || -n "$SHARED_NETWORK" ]] || return 0
+  if [[ -n "$requested" || -e "$saved" || -L "$saved" ]]; then
+    if [[ -n "$requested" ]]; then
+      SHARED_NETWORK="$requested"
+    else
+      [[ -f "$saved" && ! -L "$saved" ]] || { fail "Unsafe Docker network setting: $saved"; return 1; }
+      SHARED_NETWORK=$(<"$saved") || return 1
+    fi
+    valid_bridge "$SHARED_NETWORK" || { fail "Invalid Docker bridge in $saved"; return 1; }
+    custom=1
+    ensure_shared_network custom || return 1
+    # The subshell scopes this trap to one chain. Never undo a pre-existing endpoint.
+    trap rollback_connections EXIT
+  else
+    select_shared_network && ensure_shared_network || return 1
+  fi
   for kind in algod kmd indexer; do
     if ! route=$(service_for_kind "$kind"); then
       if [[ "$kind" == algod ]]; then fail "Cannot locate the algod service for '$CHAIN_NAME'"; return 1; fi
@@ -519,23 +599,62 @@ share_prepared_chain() {
     fi
     IFS=$'\t' read -r service target <<< "$route"
     container=$(compose ps -a -q "$service") || return 1
-    [[ -n "$container" ]] || { warn "No '$CHAIN_NAME' $kind container yet. Retry with 'whctl share $CHAIN_NAME'."; continue; }
+    if [[ -z "$container" ]]; then
+      warn "No '$CHAIN_NAME' $kind container yet. Retry with 'whctl share $CHAIN_NAME'."
+      if (( custom )); then return 1; fi
+      continue
+    fi
     [[ "$container" != *$'\n'* ]] || { fail "Expected one container for '$CHAIN_NAME' $service"; return 1; }
     alias="$CHAIN_NAME-$service"
     [[ ${#alias} -le 63 ]] || alias="$service.$CHAIN_NAME"
-    attach_shared_network "$container" "$alias" || return 1
-    address=$(shared_ip "$container") || return 1
-    say "  AlgoKit $CHAIN_NAME $kind from Docker: http://$alias:$target"
-    if [[ -n "$address" ]]; then say "  AlgoKit $CHAIN_NAME $kind from Kubernetes pods: http://$address:$target"; fi
+    if [[ ! -v seen[$container] ]]; then
+      seen[$container]=1
+      if (( custom )); then
+        networks=$(previous_chain_networks "$container" "$alias") || return 1
+        while IFS= read -r -u 8 old; do
+          [[ -n "$old" ]] || continue
+          valid_bridge "$old" || return 1
+          detach_networks+=("$old")
+          detach_containers+=("$container")
+        done 8<<< "$networks"
+      fi
+      attach_shared_network "$container" "$alias" new_connections || return 1
+    fi
+    endpoints+=("  AlgoKit $CHAIN_NAME $kind from Docker: http://$alias:$target")
+    if (( ! custom )); then
+      address=$(shared_ip "$container") || return 1
+      if [[ -n "$address" ]]; then endpoints+=("  AlgoKit $CHAIN_NAME $kind from Kubernetes pods: http://$address:$target"); fi
+    fi
   done
-}
+  # Keep the old route usable until every new connection has succeeded.
+  if [[ -n "$requested" ]]; then save_chain_network "$requested" || return 1; fi
+  trap - EXIT
+  show_shared_network
+  if (( ${#endpoints[@]} )); then printf '%s\n' "${endpoints[@]}"; fi
+  local bad=0
+  for i in "${!detach_networks[@]}"; do
+    docker network disconnect "${detach_networks[i]}" "${detach_containers[i]}" || bad=1
+  done
+  if (( bad )); then
+    fail "Connected to '$SHARED_NETWORK', but cleanup is incomplete. Retry 'whctl share $CHAIN_NAME --network $SHARED_NETWORK'."
+    return 1
+  fi
+)
 share_chain_one() {
-  prepare_chain "$1" && check_identity || return 1
+  local requested="${2:-}" SHARED_NETWORK="$SHARED_NETWORK"
+  prepare_chain "$1" && check_unique_project && check_identity || return 1
   local state
   state=$(chain_state) || return 1
   case "$state" in
-    running|partial) share_prepared_chain;;
-    stopped|not-created) warn "AlgoKit '$1' is $state. Run 'whctl start algorand $1' to share it.";;
+    running|partial) share_prepared_chain "$requested";;
+    stopped|not-created)
+      if [[ -n "$requested" ]]; then
+        SHARED_NETWORK="$requested"
+        ensure_shared_network custom && save_chain_network "$requested" || return 1
+        info "Saved Docker network '$requested' for '$1'. It will be applied on start."
+        return 0
+      fi
+      warn "AlgoKit '$1' is $state. Run 'whctl start algorand $1' to share it.";;
     *) fail "Cannot share '$1' in state '$state'";;
   esac
 }
@@ -583,16 +702,20 @@ print(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
   say "  Wormhole Algorand Indexer: http://$PROFILE:31898"
 }
 share() {
-  [[ $# -le 1 ]] || { usage 'Usage: share [NAME|--all]'; return 2; }
+  if [[ $# -eq 3 && "$2" == --network ]] && valid_name "$1" && valid_bridge "$3"; then
+    with_chain_lock share_chain_one "$1" "$3"
+    return $?
+  fi
+  [[ $# -le 1 ]] || { usage 'Usage: share [NAME|--all] or share NAME --network NETWORK'; return 2; }
   [[ -n "$SHARED_NETWORK" ]] || { fail 'Shared networking is disabled by WHCTL_SHARED_NETWORK'; return 1; }
   need docker && need python3 || return 1
   local selector="${1:---all}" name bad=0
   if [[ "$selector" != --all ]]; then with_chain_lock share_chain_one "$selector"; return $?; fi
   if cluster_running; then share_wormhole_node || bad=1; fi
-  while IFS= read -r name; do
+  while IFS= read -r -u 8 name; do
     [[ -n "$name" ]] || continue
     with_chain_lock share_chain_one "$name" </dev/null || bad=1
-  done < <(chain_names)
+  done 8< <(chain_names)
   return "$bad"
 }
 
@@ -635,13 +758,13 @@ for s in c.get("services",{}).values():
   local configured
   configured=$(config_json | python3 -c 'import json,sys; print("\n".join(v["name"] for v in (json.load(sys.stdin).get("volumes") or {}).values()))') || return 1
   existing=$(docker volume ls --format '{{.Name}}') || return 1
-  while IFS= read -r v; do
+  while IFS= read -r -u 8 v; do
     [[ -n "$v" ]] || continue
     if grep -Fxq -- "$v" <<< "$existing"; then
       owner=$(docker volume inspect --format '{{index .Labels "com.docker.compose.project"}}' "$v") || return 1
       [[ "$owner" == "$CHAIN_PROJECT" ]] || { fail "Volume $v is not owned by $CHAIN_PROJECT"; return 1; }
     fi
-  done <<< "$configured"
+  done 8<<< "$configured"
 }
 chain_destroy_one() {
   local name="$1" action="$2" volumes v
@@ -649,10 +772,10 @@ chain_destroy_one() {
   info "Deleting containers and volumes for $name ($CHAIN_PROJECT)"
   compose down --volumes --remove-orphans || return 1
   volumes=$(docker volume ls --filter "label=com.docker.compose.project=$CHAIN_PROJECT" --format '{{.Name}}') || return 1
-  while IFS= read -r v; do
+  while IFS= read -r -u 8 v; do
     [[ -n "$v" ]] || continue
     docker volume rm "$v" || return 1
-  done <<< "$volumes"
+  done 8<<< "$volumes"
   if [[ "$action" == delete ]]; then
     [[ ! -L "$ALGOKIT_HOME" && ! -L "$CHAIN_DIR" ]] || return 1
     rm -rf -- "$CHAIN_DIR" || return 1
@@ -674,15 +797,15 @@ chain_destroy_many() {
   [[ ! -L "$ALGOKIT_HOME" ]] || { fail 'AlgoKit config root is a symlink'; return 1; }
   if [[ "$selector" != --all ]]; then chain_destroy_one "$selector" "$action"; return $?; fi
   names=$(chain_names) || { fail "Could not list AlgoKit LocalNets in '$ALGOKIT_HOME'"; return 1; }
-  while IFS= read -r name; do
+  while IFS= read -r -u 8 name; do
     [[ -n "$name" ]] || continue
     chain_destroy_preflight "$name" "$action" || return 1
-  done <<< "$names"
+  done 8<<< "$names"
   if (( include_wormhole )); then wormhole_destroy "$action" || return 1; fi
-  while IFS= read -r name; do
+  while IFS= read -r -u 8 name; do
     [[ -n "$name" ]] || continue
     chain_destroy_one "$name" "$action" || return 1
-  done <<< "$names"
+  done 8<<< "$names"
   return 0
 }
 
@@ -690,7 +813,7 @@ chain_destroy_many() {
 chain_list() {
   local name state rpc found=0 compose_ready=''
   printf '%-20s %-14s %-12s %s\n' ALGOKIT STATE ALGOD_RPC COMPOSE_DIR
-  while IFS= read -r name; do
+  while IFS= read -r -u 8 name; do
     [[ -n "$name" ]] || continue
     ((found+=1))
     if ! resolve_chain "$name" 2>/dev/null; then
@@ -707,7 +830,7 @@ chain_list() {
       rpc=$(endpoint algod 2>/dev/null) || rpc=-
     else state=invalid-config; rpc=-; fi
     printf '%-20s %-14s %-12s %s\n' "$name" "$state" "$rpc" "$CHAIN_DIR"
-  done < <(chain_names)
+  done 8< <(chain_names)
   (( found )) || info "No AlgoKit LocalNet configs found in $ALGOKIT_HOME"
 }
 chain_status() {
@@ -735,9 +858,9 @@ ports() {
   local name bad=0
   printf '%-16s %-10s %s\n' ALGOKIT SERVICE HOST_ENDPOINT
   if (( $# )); then chain_ports_one "$1"; return $?; fi
-  while IFS= read -r name; do
+  while IFS= read -r -u 8 name; do
     [[ -z "$name" ]] || chain_ports_one "$name" || bad=1
-  done < <(chain_names)
+  done 8< <(chain_names)
   return "$bad"
 }
 chain_goal() {
@@ -776,7 +899,7 @@ wallet_goal() {
 running_wallet_chain() {
   local names name route service running selected=''
   names=$(chain_names) || return 1
-  while IFS= read -r name; do
+  while IFS= read -r -u 8 name; do
     [[ -n "$name" ]] || continue
     prepare_chain "$name" || return 1
     running=$(compose ps --status running --services) || return 1
@@ -789,7 +912,7 @@ running_wallet_chain() {
       return 1
     fi
     selected="$name"
-  done <<< "$names"
+  done 8<<< "$names"
   [[ -n "$selected" ]] || { fail 'Start an AlgoKit LocalNet or specify a chain'; return 1; }
   say "$selected"
 }
@@ -824,7 +947,7 @@ use_algorand() {
 wallet_for_address() {
   local address="$1" listing displayed wallet accounts candidates
   listing=$(wallet_goal wallet list) || return 1
-  while IFS= read -r displayed; do
+  while IFS= read -r -u 8 displayed; do
     [[ -n "$displayed" ]] || continue
     candidates=("$displayed")
     if [[ "$displayed" == *' (default)' ]]; then candidates+=("${displayed% (default)}"); fi
@@ -835,7 +958,7 @@ wallet_for_address() {
         return 0
       fi
     done
-  done < <(sed -nE 's/^Wallet:[[:blank:]](.*)$/\1/p' <<< "$listing")
+  done 8< <(sed -nE 's/^Wallet:[[:blank:]](.*)$/\1/p' <<< "$listing")
   fail "Address '$address' was not found in an accessible wallet on '$CHAIN_NAME'."
 }
 wallet_key() {
@@ -1067,13 +1190,13 @@ chain_health_one() {
 chain_health() {
   local selector="${1:---all}" name bad=0 count=0 strict="${2:-0}"
   if [[ "$selector" == --all ]]; then
-    while IFS= read -r name; do
+    while IFS= read -r -u 8 name; do
       [[ -n "$name" ]] || continue
       ((count+=1))
       # Compose exec can consume stdin even with -T. Reserve the loop input
       # for discovery so a probe cannot swallow the remaining chain names.
       chain_health_one "$name" "$strict" </dev/null || bad=1
-    done < <(chain_names)
+    done 8< <(chain_names)
     (( count )) || warn 'No AlgoKit LocalNet chains discovered.'
     (( bad == 0 ))
   else chain_health_one "$selector" 1; fi
@@ -1115,7 +1238,7 @@ chain_genesis() {
       warn 'Wormhole upstream genesis hash unavailable from goal status'
     fi
   fi
-  while IFS= read -r name; do
+  while IFS= read -r -u 8 name; do
     [[ -n "$name" ]] || continue
     if ! prepare_chain "$name" || ! check_identity; then bad=1; continue; fi
     ep=$(endpoint algod 2>/dev/null) || continue
@@ -1127,7 +1250,7 @@ chain_genesis() {
     printf '%-20s %s\n' "$name" "$hash"
     if [[ -n "${seen[$hash]:-}" ]]; then warn "DUPLICATE genesis: $name and ${seen[$hash]}"; bad=1; fi
     seen["$hash"]="$name"; ((count+=1))
-  done < <(chain_names)
+  done 8< <(chain_names)
   (( count >= 2 )) || warn 'Fewer than two running AlgoKit chains with readable genesis hashes.'
   (( bad == 0 ))
 }
@@ -1315,8 +1438,9 @@ proc_start() {
   [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/stat" ]] || return 1
   stat=$(cat "/proc/$pid/stat") || return 1
   stat="${stat##*) }"
-  set -- $stat
-  printf '%s\n' "${20:-}"
+  local -a fields
+  read -r -a fields <<< "$stat"
+  printf '%s\n' "${fields[19]:-}"
 }
 tilt_owned_pid() {
   local pid start current args
@@ -1476,7 +1600,7 @@ remove_unused_networks() {
   shared=$(docker network ls --no-trunc --filter "label=io.whctl.profile=$PROFILE" --format '{{.ID}}') || return 1
   minikube=$(docker network ls --no-trunc --filter 'label=created_by.minikube.sigs.k8s.io=true' \
     --filter "label=name.minikube.sigs.k8s.io=$PROFILE" --format '{{.ID}}') || return 1
-  while IFS= read -r id; do
+  while IFS= read -r -u 8 id; do
     [[ -n "$id" ]] || continue
     network=$(docker network inspect --format '{{.Name}} {{len .Containers}}' "$id") || return 1
     read -r name attached <<< "$network"
@@ -1487,7 +1611,7 @@ remove_unused_networks() {
     fi
     docker network rm "$id" >/dev/null || return 1
     info "Removed Docker network '$name'"
-  done < <(printf '%s\n' "$shared" "$minikube" | LC_ALL=C sort -u)
+  done 8< <(printf '%s\n' "$shared" "$minikube" | LC_ALL=C sort -u)
 }
 remove_all_devnets() {
   need docker && need minikube || return 1
@@ -1718,7 +1842,7 @@ install_self() {
         return 0
       fi
     fi
-    mkdir -p -m 700 -- "$dir" || return 1
+    mkdir -p -- "$dir" || return 1
     install -m 755 -T -- "$source" "$target" || return 1
   fi
   info "Installed: $target"
@@ -1761,12 +1885,12 @@ bootstrap() {
 
 # --- Help and command dispatch ---
 help() {
-  local topic="${1-quick}"
-  [[ $# -le 1 && ( "$topic" == quick || "$topic" == wormhole || "$topic" == algorand ||
-    "$topic" == troubleshoot || "$topic" == all ) ]] ||
-    { usage 'Usage: whctl help [wormhole|algorand|troubleshoot|all]'; return 2; }
+  local topic="${1-}"
+  [[ $# -eq 0 || $# -eq 1 && ( "$topic" == quick || "$topic" == wormhole || "$topic" == algorand ||
+    "$topic" == networking || "$topic" == troubleshoot ) ]] ||
+    { usage 'Usage: whctl help [quick|wormhole|algorand|networking|troubleshoot]'; return 2; }
 
-  if [[ "$topic" == quick || "$topic" == all ]]; then
+  if [[ "$topic" == quick || $# -eq 0 ]]; then
     cat <<'HELP'
 whctl — Local Wormhole and Algorand development
 
@@ -1776,10 +1900,11 @@ whctl — Local Wormhole and Algorand development
   whctl health               Check the running devnets
   whctl stop all             Stop both environments and keep their data
 
-More help: whctl help wormhole | algorand | troubleshoot
+  whctl help                 List all commands
+  whctl help TOPIC           quick | wormhole | algorand | networking | troubleshoot
 HELP
   fi
-  if [[ "$topic" == wormhole || "$topic" == all ]]; then
+  if [[ "$topic" == wormhole || $# -eq 0 ]]; then
     cat <<'HELP'
 
 WORMHOLE
@@ -1789,15 +1914,23 @@ WORMHOLE
   remove wormhole [--yes]      Tear down the Minikube profile
   smoke wormhole               Publish and verify a signed test message
 
-Use all with lifecycle commands to include both environments.
-remove all also removes unused managed Docker bridges.
+  pods | services | events     List Kubernetes resources in the configured namespace
+  watch                        Watch pod changes
+
+BOTH ENVIRONMENTS
+  start|stop|restart all       Manage Wormhole and all LocalNets
+  status|health all            Inspect both environments
+  reset all [--yes]            Erase devnet data and start fresh
+  remove all [--yes]           Remove devnets and unused managed Docker bridges
+  clean [--yes]                Alias for remove all
+  delete wormhole|algorand|all [--yes]  Remove devnets without extra bridge cleanup
 HELP
   fi
-  if [[ "$topic" == algorand || "$topic" == all ]]; then
+  if [[ "$topic" == algorand || $# -eq 0 ]]; then
     cat <<'HELP'
 
 ALGORAND
-  create algorand NAME [--no-start]  Create an independent test chain
+  create algorand NAME [--network NETWORK] [--no-start]  Create an independent test chain
   start|stop|restart algorand [NAME] Manage one or all named chains
   status|health algorand [NAME]      Inspect one or all chains
   wait algorand NAME [SECONDS]      Wait for a chain to be ready
@@ -1806,6 +1939,21 @@ ALGORAND
   smoke algorand NAME                Send and confirm a test self-payment
 
 Omit NAME to target all discovered chains on commands that accept [NAME].
+
+LOCALNET CHAIN COMMANDS
+  chain list | chain status [NAME]    List chains or inspect one
+  chain preflight NAME                Check Compose configuration and identity
+  chain info NAME                     Show node status
+  chain partkeys NAME                 List participation keys
+  chain genesis                       Compare running chains' genesis hashes
+  chain logs NAME [LINES]             Show Compose logs
+  chain create NAME [--network NETWORK] [--no-start]
+  chain start|stop NAME|--all
+  chain restart NAME
+  chain reset|remove|delete NAME|--all [--yes]
+  chain health [NAME|--all]
+  chain wait NAME [SECONDS]
+  chain smoke NAME
 
 LOCALNET WALLETS
   use algorand [CHAIN|--clear]              Set, show, or clear the active chain
@@ -1824,14 +1972,28 @@ LOCALNET WALLETS
     Find the sender's wallet and send microALGO or asset base units.
 HELP
   fi
-  if [[ "$topic" == troubleshoot || "$topic" == all ]]; then
+  if [[ "$topic" == networking || $# -eq 0 ]]; then
+    cat <<'HELP'
+
+NETWORKING
+  network                       Show Minikube services and LocalNet endpoints
+  verify-network [all|--strict] Show network details and run health checks
+  ports [NAME]                  Show current RPC ports
+  share [NAME|--all]            Configure shared Docker networking
+  share NAME --network NETWORK  Create or reuse a bridge and switch this chain to it
+
+Omit NAME to share all running environments. A stopped chain uses its new
+bridge on the next start.
+HELP
+  fi
+  if [[ "$topic" == troubleshoot || $# -eq 0 ]]; then
     cat <<'HELP'
 
 TROUBLESHOOTING
-  doctor                       Check local tools and configuration
+  doctor                        Check local tools and configuration
+  dashboard                     Summarize disk usage, workloads and LocalNets
+  describe NAME                 Inspect a workload or named chain
   logs NAME [LINES]             Show logs for a workload or named chain
-  ports [NAME]                  Show current RPC ports
-  share [NAME]                  Attach devnets to the shared Docker network
   health --strict               Include inactive environments in health checks
   diagnostics [NEW_DIRECTORY]   Write a metadata snapshot
 
@@ -1902,13 +2064,23 @@ chain_dispatch() {
         { usage "Usage: chain $sub NAME|--all [--yes]"; return 2; }
       chain_destroy_confirmed "$sub" "$@";;
     create)
-      [[ $# -ge 1 && $# -le 2 ]] || { usage 'Usage: create algorand NAME [--no-start]'; return 2; }
-      if (( $# == 2 )); then
-        [[ "$2" == --no-start ]] || { usage 'Usage: create algorand NAME [--no-start]'; return 2; }
-        with_chain_lock chain_create_one "$1" 1
-      else
-        with_chain_lock chain_create_one "$1" 0
-      fi;;
+      local name="${1:-}" network='' no_start=0
+      local syntax='Usage: create algorand NAME [--network NETWORK] [--no-start]'
+      valid_name "$name" || { usage "$syntax"; return 2; }
+      shift
+      while (( $# )); do
+        if [[ "$1" == --no-start && "$no_start" == 0 ]]; then
+          no_start=1
+          shift
+        elif [[ "$1" == --network && -z "$network" ]] && valid_bridge "${2:-}"; then
+          network="$2"
+          shift 2
+        else
+          usage "$syntax"
+          return 2
+        fi
+      done
+      with_chain_lock chain_create_one "$name" "$no_start" "$network";;
     list)
       [[ $# -eq 0 ]] || { usage 'Usage: chain list'; return 2; }
       chain_list;;
@@ -1941,8 +2113,9 @@ chain_dispatch() {
 
 main() {
   validate_env || return $?
+  if (( $# == 0 )); then help quick; return $?; fi
   local cmd="${1:-help}"
-  (( $# == 0 )) || shift
+  shift
   case "$cmd" in
     version|--version|doctor|network|pods|services|events|watch)
       [[ $# -eq 0 ]] || { usage "Usage: $cmd"; return 2; };;

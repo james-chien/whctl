@@ -63,7 +63,23 @@ On Docker-backed Minikube with containerd and a loopback registry port, `devnet-
 
 ## Connect a Codex container
 
-Wormhole and AlgoKit setup share Minikube's Docker bridge. For the default profile, the bridge is named `wormhole`. Setup prints the Docker commands and endpoint addresses. Docker Engine needs to support `docker network connect --gw-priority` so the LocalNet containers keep their original default routes.
+By default, Wormhole and AlgoKit share Minikube's Docker bridge, usually named `wormhole`. Setup prints the Docker commands and endpoint addresses. Docker Engine needs to support `docker network connect --gw-priority` so the LocalNet containers keep their original default routes.
+
+To choose a user-defined Docker bridge for one LocalNet, pass `--network`. Both commands below reuse an existing bridge or create it if missing.
+
+```sh
+docker network create team-dev                         # Optional
+./whctl.sh create algorand dev --network team-dev
+./whctl.sh share dev --network integration             # Switch later
+```
+
+The choice is saved in the chain's `.whctl-network` file and takes precedence over Minikube's bridge. With `--no-start`, creation still prepares the bridge. Switching a stopped chain takes effect on its next start.
+
+For a running chain, `share` connects the algod, KMD and indexer RPC containers before disconnecting their previous whctl attachments. It keeps the private Compose network, ledger and old bridge intact. Attach your clients to the new bridge too. Minikube stays on its own bridge, so pod access may be unavailable on a custom network.
+
+If a connection or save fails, `whctl` keeps the previous setting and tries to undo connections made during the switch. If disconnecting an old bridge fails, the new setting stays active. Run the same `share NAME --network NETWORK` command again to retry cleanup. Until cleanup succeeds, RPCs may be reachable on both bridges.
+
+To use the default setup with a Docker client, run the following commands.
 
 ```sh
 ./whctl.sh share                                     # Attach environments that are already running
@@ -101,7 +117,7 @@ The default `health` skips stopped Minikube and inactive LocalNets. An explicit 
 ./whctl.sh restart wormhole
 ```
 
-Use `help wormhole`, `help algorand`, or `help troubleshoot` for a focused command list. Existing `chain` commands and the older `--all` flag on `start`, `stop`, and `restart` still work.
+Run `whctl help` to list all commands or `whctl` for a quick start. Use `help wormhole`, `help algorand`, `help networking`, or `help troubleshoot` for a focused command list. Existing `chain` commands and the older `--all` flag on `start`, `stop`, and `restart` still work.
 
 ## Develop with Algorand wallets
 
@@ -166,7 +182,7 @@ Treat the mnemonic as the private key and keep it out of application logs. These
 | `WHCTL_PROFILE` | `wormhole` |
 | `WHCTL_NAMESPACE` | `wormhole` |
 | `WHCTL_REPO` | `$HOME/wormhole` |
-| `WHCTL_STATE` | `${XDG_STATE_HOME:-$HOME/.local/state}/whctl` |
+| `WHCTL_STATE` | `${XDG_STATE_HOME:-$HOME/.local/state}/whctl`. Use a dedicated directory. When initializing it, whctl rejects a symlink and sets permissions to `0700` |
 | `WHCTL_ALGOKIT_HOME` | `${XDG_CONFIG_HOME:-$HOME/.config}/algokit` |
 | `WHCTL_CPUS`, `WHCTL_MEMORY`, `WHCTL_DISK` | `8`, `8192` MiB, `50g` for new Minikube profiles |
 | `WHCTL_SHARED_NETWORK` | The Minikube profile name for new setups. An existing Minikube profile uses its current bridge. Set the variable to an empty value to skip shared networking on subsequent setup calls |
