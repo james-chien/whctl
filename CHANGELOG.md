@@ -1,11 +1,12 @@
 # Changelog
 
-The version printed by the CLI is currently `1.0.1`. The entries below summarize changes in this working copy ahead of its first GitHub publication.
+The version printed by the CLI is currently `1.1.0`. The entries below summarize changes in this working copy ahead of its first GitHub publication.
 
 ## Unreleased
 
 ### Added
 
+- `status algorand` shows each LocalNet's configured Docker bridge, including the saved choice for a stopped chain.
 - `whctl help networking` groups `network`, `ports`, and `share` in a dedicated section of `whctl help`.
 - `create algorand NAME --network NETWORK` creates or reuses a Docker bridge for a LocalNet's RPC containers. `share NAME --network NETWORK` switches bridges and saves the choice for future starts.
 - `wallet rename [CHAIN] OLD_NAME NEW_NAME` renames a LocalNet wallet while keeping its accounts.
@@ -38,6 +39,7 @@ The version printed by the CLI is currently `1.0.1`. The entries below summarize
 
 ### Fixed
 
+- When a container is already attached to a bridge, whctl checks for the expected DNS alias before reporting RPC endpoints. A missing alias leaves the existing attachment untouched.
 - Failed Docker network switches now roll back new attachments if connecting or saving fails. If removing old connections fails, retry the same command to finish cleanup.
 - Bulk operations and Compose identity checks keep discovery input separate from subprocess stdin so commands cannot skip later chains or containers.
 - whctl refuses to initialize a symlinked state directory or read a symlinked Docker network setting.

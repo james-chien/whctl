@@ -5,7 +5,7 @@
 set -uo pipefail
 umask 077
 
-VERSION=1.0.1
+VERSION=1.1.0
 PROFILE="${WHCTL_PROFILE:-${WORMHOLECTL_PROFILE:-wormhole}}"
 NAMESPACE="${WHCTL_NAMESPACE:-${WORMHOLECTL_NAMESPACE:-wormhole}}"
 REPO="${WHCTL_REPO:-${WORMHOLECTL_REPO:-$HOME/wormhole}}"
@@ -517,13 +517,19 @@ shared_ip() {
   docker inspect --type container --format "{{with index .NetworkSettings.Networks \"$SHARED_NETWORK\"}}{{.IPAddress}}{{end}}" "$1"
 }
 attach_shared_network() {
-  local container="$1" alias="$2" attached error attempt
+  local container="$1" alias="$2" attachment error attempt
   local attempts=30
   local -n connected="$3"
   for ((attempt=1; attempt<=attempts; attempt++)); do
-    attached=$(docker inspect --type container --format "{{if index .NetworkSettings.Networks \"$SHARED_NETWORK\"}}yes{{end}}" "$container") ||
+    # Keep a marker even when Docker reports a null or empty alias list.
+    attachment=$(docker inspect --type container --format \
+      "{{with index .NetworkSettings.Networks \"$SHARED_NETWORK\"}}{{println \"attached\"}}{{range .Aliases}}{{println .}}{{end}}{{end}}" "$container") ||
       return 1
-    [[ "$attached" == yes ]] && return 0
+    if [[ -n "$attachment" ]]; then
+      if grep -Fxq -- "$alias" <<< "$attachment"; then return 0; fi
+      fail "Container $container is already on '$SHARED_NETWORK' without DNS alias '$alias'. Check its network settings and add the alias or choose another bridge."
+      return 1
+    fi
     # Keep Compose's default route. The indexer can restart while its DB initializes.
     if error=$(docker network connect --gw-priority -1 --alias "$alias" "$SHARED_NETWORK" "$container" 2>&1); then
       connected+=("$container")
@@ -540,6 +546,14 @@ show_shared_network() {
   info "Shared Docker network: $SHARED_NETWORK"
   say "  Start Codex: docker run --network $SHARED_NETWORK CODEX_IMAGE"
   say "  Attach an existing container: docker network connect $SHARED_NETWORK CONTAINER_NAME"
+}
+saved_chain_network() {
+  local saved="$CHAIN_DIR/.whctl-network" network
+  [[ -e "$saved" || -L "$saved" ]] || return 0
+  [[ -f "$saved" && ! -L "$saved" ]] || { fail "Unsafe Docker network setting: $saved"; return 1; }
+  network=$(<"$saved") || return 1
+  valid_bridge "$network" || { fail "Invalid Docker bridge in $saved"; return 1; }
+  say "$network"
 }
 save_chain_network() {
   local temp
@@ -572,19 +586,14 @@ rollback_connections() {
   done
 }
 share_prepared_chain() (
-  local requested="${1:-}" saved="$CHAIN_DIR/.whctl-network" custom=0
+  local requested="${1:-}" selected="${1:-}" custom=0
   local SHARED_NETWORK="$SHARED_NETWORK" kind route service target container address alias old networks i
   local -a endpoints=() new_connections=() detach_networks=() detach_containers=()
   local -A seen=()
   [[ -n "$requested" || -n "$SHARED_NETWORK" ]] || return 0
-  if [[ -n "$requested" || -e "$saved" || -L "$saved" ]]; then
-    if [[ -n "$requested" ]]; then
-      SHARED_NETWORK="$requested"
-    else
-      [[ -f "$saved" && ! -L "$saved" ]] || { fail "Unsafe Docker network setting: $saved"; return 1; }
-      SHARED_NETWORK=$(<"$saved") || return 1
-    fi
-    valid_bridge "$SHARED_NETWORK" || { fail "Invalid Docker bridge in $saved"; return 1; }
+  if [[ -z "$selected" ]]; then selected=$(saved_chain_network) || return 1; fi
+  if [[ -n "$selected" ]]; then
+    SHARED_NETWORK="$selected"
     custom=1
     ensure_shared_network custom || return 1
     # The subshell scopes this trap to one chain. Never undo a pre-existing endpoint.
@@ -810,14 +819,29 @@ chain_destroy_many() {
 }
 
 # --- AlgoKit LocalNet inspection ---
+chain_network_status() {
+  # Cache the profile lookup for this listing only. Never create or attach a bridge.
+  local -n result="$1" fallback="$2"
+  local SHARED_NETWORK="$SHARED_NETWORK"
+  result=$(saved_chain_network 2>/dev/null) || result=invalid
+  if [[ -z "$SHARED_NETWORK" ]]; then
+    result="${result:+$result }(disabled)"
+  elif [[ -z "$result" ]]; then
+    if [[ -z "$fallback" ]]; then
+      if select_shared_network 2>/dev/null; then fallback="$SHARED_NETWORK"; else fallback=unknown; fi
+    fi
+    result="$fallback"
+  fi
+}
 chain_list() {
-  local name state rpc found=0 compose_ready=''
-  printf '%-20s %-14s %-12s %s\n' ALGOKIT STATE ALGOD_RPC COMPOSE_DIR
+  local name state rpc network default_network='' found=0 compose_ready=''
+  local row='%-20s %-14s %-21s %-20s %s\n'
+  printf "$row" ALGOKIT STATE ALGOD_RPC DOCKER_NETWORK COMPOSE_DIR
   while IFS= read -r -u 8 name; do
     [[ -n "$name" ]] || continue
     ((found+=1))
     if ! resolve_chain "$name" 2>/dev/null; then
-      printf '%-20s %-14s %-12s %s\n' "$name" invalid-config - "$ALGOKIT_HOME"
+      printf "$row" "$name" invalid-config - - "$ALGOKIT_HOME"
       continue
     fi
     if [[ -z "$compose_ready" ]]; then
@@ -829,7 +853,8 @@ chain_list() {
       state=$(chain_state) || state=error
       rpc=$(endpoint algod 2>/dev/null) || rpc=-
     else state=invalid-config; rpc=-; fi
-    printf '%-20s %-14s %-12s %s\n' "$name" "$state" "$rpc" "$CHAIN_DIR"
+    chain_network_status network default_network
+    printf "$row" "$name" "$state" "$rpc" "$network" "$CHAIN_DIR"
   done 8< <(chain_names)
   (( found )) || info "No AlgoKit LocalNet configs found in $ALGOKIT_HOME"
 }
@@ -837,7 +862,11 @@ chain_status() {
   if (( $# == 0 )); then chain_list; return; fi
   [[ $# -eq 1 ]] || { usage 'Usage: chain status [NAME]'; return 2; }
   prepare_chain "$1" && check_identity || return 1
+  # shellcheck disable=SC2034 # chain_network_status reads the cache by reference.
+  local network default_network=''
+  chain_network_status network default_network
   say "=== AlgoKit $CHAIN_NAME / project $CHAIN_PROJECT ==="
+  say "Configured Docker network: $network"
   compose ps -a || return 1
   show_chain_ports
 }

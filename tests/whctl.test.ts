@@ -83,18 +83,25 @@ case "$1" in
       create) touch "$MOCK_LOG.created";;
       disconnect)
         [[ -z "$DISCONNECT_EXIT" ]] || exit "$DISCONNECT_EXIT"
-        rm -f "$MOCK_LOG.shared.$4";;
+        rm -f "$MOCK_LOG.shared.$3.$4";;
       connect)
         [[ -z "$CONNECT_EXIT" ]] || exit "$CONNECT_EXIT"
         [[ "$FAIL_CONTAINER" != "\${@: -1}" ]] || exit 1
-        touch "$MOCK_LOG.shared.\${@: -1}";;
+        printf '%s\n' "$6" > "$MOCK_LOG.shared.$7.$8";;
       *) exit 90;;
     esac;;
   inspect)
     case "$*" in
       *'name.minikube.sigs.k8s.io'*) printf 'test-profile\ndevnet-test\n';;
       *'{{json .NetworkSettings.Networks}}'*) printf '%s\n' "$NETWORKS" | sed 's/^$/{}/';;
-      *'{{if index'*) if [[ "$ALREADY_CONNECTED" == "\${@: -1}" || -f "$MOCK_LOG.shared.\${@: -1}" ]]; then printf 'yes\n'; fi;;
+      *'range .Aliases'*)
+        bridge=$(cut -d '"' -f 2 <<< "$5")
+        if [[ "$ALREADY_CONNECTED" == "$6" ]]; then
+          printf 'attached\n%s\n' "$ALIASES"
+        elif [[ -f "$MOCK_LOG.shared.$bridge.$6" ]]; then
+          printf 'attached\n'
+          cat "$MOCK_LOG.shared.$bridge.$6"
+        fi;;
       *'{{.IPAddress}}'*) printf '172.20.0.3\n';;
       *) exit 90;;
     esac;;
@@ -289,6 +296,57 @@ test('shared verbs can target a specific Algorand chain', t => {
   assert.doesNotMatch(f.calls(), / -p test_beta |^minikube /m)
 })
 
+test('version reports the network management release', t => {
+  const f = fixture(t)
+  for (const flag of ['version', '--version']) {
+    assert.deepEqual(f.run([flag]), { code: 0, output: '1.1.0\n' })
+  }
+})
+
+test('Algorand status shows saved and default bridges without changing Docker', t => {
+  const f = fixture(t)
+  const dir = f.chain('alpha')
+  f.chain('beta')
+  f.chain('gamma')
+  dockerMock(f)
+  writeFileSync(join(dir, '.whctl-network'), 'Team_net.1\n')
+  const env = { WHCTL_SHARED_NETWORK: 'fallback' }
+  const list = f.run(['status', 'algorand'], env)
+  assert.equal(list.code, 0, list.output)
+  assert.match(list.output, /ALGOD_RPC\s+DOCKER_NETWORK\s+COMPOSE_DIR/)
+  assert.match(list.output, /alpha\s+running\s+\S+\s+Team_net\.1\s/)
+  assert.match(list.output, /beta\s+running\s+\S+\s+devnet-test\s/)
+  assert.match(list.output, /gamma\s+running\s+\S+\s+devnet-test\s/)
+  const one = f.run(['status', 'algorand', 'alpha'], { ...env, RUNNING: '' })
+  assert.match(one.output, /Configured Docker network: Team_net\.1/)
+  assert.equal(f.calls().match(/name\.minikube\.sigs\.k8s\.io/g)?.length, 1)
+  const disabled = f.run(['status', 'algorand'])
+  assert.match(disabled.output, /Team_net\.1 \(disabled\)/)
+  assert.match(disabled.output, /beta\s+running\s+\S+\s+\(disabled\)/)
+  assert.doesNotMatch(f.calls(), /^docker network | (up|start|restart|stop|down)\b/m)
+})
+
+test('sharing requires an exact alias on an existing attachment and preserves manual settings', t => {
+  const f = fixture(t)
+  const dir = f.chain('alpha')
+  dockerMock(f)
+  const saved = join(dir, '.whctl-network')
+  writeFileSync(saved, 'original\n')
+  const args = ['share', 'alpha', '--network', 'manual']
+  const env = { ALREADY_CONNECTED: 'ab1234567890' }
+  for (const aliases of ['', 'alpha-algod-other\nother-alpha-algod']) {
+    const result = f.run(args, { ...env, ALIASES: aliases })
+    assert.equal(result.code, 1, result.output)
+    assert.match(result.output, /'manual' without DNS alias 'alpha-algod'/)
+    assert.doesNotMatch(result.output, /from Docker:/)
+    assert.equal(readFileSync(saved, 'utf8'), 'original\n')
+  }
+  const valid = f.run(args, { ...env, ALIASES: 'other\nalpha-algod\nlast' })
+  assert.equal(valid.code, 0, valid.output)
+  assert.match(valid.output, /http:\/\/alpha-algod:8080/)
+  assert.doesNotMatch(f.calls(), /^docker network (connect|disconnect) /m)
+})
+
 test('chain start attaches its RPC container and prints Codex and pod endpoints', t => {
   const f = fixture(t)
   f.chain('alpha')
@@ -379,7 +437,7 @@ test('an incomplete network switch rolls back only the new connections', t => {
   assert.doesNotMatch(failed.output, /from Docker:/)
   assert.match(f.calls(), /--alias alpha-indexer replacement cd1234567890/)
   assert.equal(readFileSync(saved, 'utf8'), 'original\n')
-  assert.equal(f.run(args, { ...env, ALREADY_CONNECTED: 'ab1234567890' }).code, 1)
+  assert.equal(f.run(args, { ...env, ALREADY_CONNECTED: 'ab1234567890', ALIASES: 'alpha-algod' }).code, 1)
   assert.deepEqual(f.calls().match(/^docker network disconnect .*$/gm), [
     'docker network disconnect replacement ab1234567890',
   ])

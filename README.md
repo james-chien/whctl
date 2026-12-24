@@ -75,6 +75,10 @@ docker network create team-dev                         # Optional
 
 The choice is saved in the chain's `.whctl-network` file and takes precedence over Minikube's bridge. With `--no-start`, creation still prepares the bridge. Switching a stopped chain takes effect on its next start.
 
+Run `./whctl.sh status algorand` to see the configured bridge for each chain in the `DOCKER_NETWORK` column, or `./whctl.sh status algorand dev` to check one chain. This read-only view shows the intended bridge even when the chain is stopped. `(disabled)` means automatic sharing is off. Use `docker network inspect NETWORK` to check live attachments.
+
+If a container is already connected, `whctl` checks for its exact DNS alias, such as `dev-algod`. If the alias is missing, the command reports an error and preserves the existing connection. Choose another bridge with `./whctl.sh share dev --network NETWORK` or update the alias where you manage the container's network settings.
+
 For a running chain, `share` connects the algod, KMD and indexer RPC containers before disconnecting their previous whctl attachments. It keeps the private Compose network, ledger and old bridge intact. Attach your clients to the new bridge too. Minikube stays on its own bridge, so pod access may be unavailable on a custom network.
 
 If a connection or save fails, `whctl` keeps the previous setting and tries to undo connections made during the switch. If disconnecting an old bridge fails, the new setting stays active. Run the same `share NAME --network NETWORK` command again to retry cleanup. Until cleanup succeeds, RPCs may be reachable on both bridges.
