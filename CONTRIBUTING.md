@@ -23,3 +23,9 @@ The TypeScript suite uses Node's built-in runner and needs no npm install or liv
 Run read-only checks against the intended environment. For reset, delete, registry, and lifecycle testing, use a disposable Minikube profile and temporary `WHCTL_STATE` and `WHCTL_ALGOKIT_HOME` directories. Run transaction smoke tests only on a devnet where test fees and ledger writes are acceptable.
 
 For bug reports or change reviews, include the command, exit code, expected and actual behavior, and relevant tool versions. A short log excerpt is usually enough. Remove credentials and review diagnostics before sharing them.
+
+### Docker manager checks
+
+Run `docker compose config --quiet`, `shellcheck -S warning whctl.sh scripts/* tests/docker-live.sh` and `docker compose build`. CI builds the manager on AMD64 and ARM64 Linux and runs its doctor against the runner daemon.
+
+On a disposable local Docker host, run `./tests/docker-live.sh` after building. Use a clean checkout with no .env overrides and leave WHCTL_SHARED_NETWORK unset. The test generates two unique chains under a temporary home subdirectory, writes a test payment, resets one and removes both. It leaves the printed custom bridges and state for inspection. On failure, set WHCTL_STATE and WHCTL_ALGOKIT_HOME to the printed root's `state` and `kit configs` directories and inspect each named project before removing it. Remove only the test bridges after verifying they are empty.

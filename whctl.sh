@@ -15,6 +15,8 @@ CPUS="${WHCTL_CPUS:-8}"
 MEMORY="${WHCTL_MEMORY:-8192}"
 DISK="${WHCTL_DISK:-50g}"
 SHARED_NETWORK="${WHCTL_SHARED_NETWORK-$PROFILE}"
+# The manager has no Minikube node. Only share on an explicit or saved bridge.
+private_by_default() { [[ ${WHCTL_CONTAINER:-} == 1 && ! -v WHCTL_SHARED_NETWORK ]]; }
 
 say() { printf '%s\n' "$*"; }
 info() { printf '[INFO] %s\n' "$*"; }
@@ -44,7 +46,9 @@ valid_path() { [[ "$1" != *$'\t'* && "$1" != *$'\n'* && "$1" != *$'\r'* ]]; }
 init_state() {
   # umask 077 protects newly created directories. Never chmod a symlink target.
   [[ ! -L "$STATE" ]] || { fail "State directory is a symlink: $STATE"; return 1; }
-  mkdir -p -- "$STATE" && chmod 700 -- "$STATE"
+  mkdir -p -- "$STATE" || return 1
+  # Never change permissions on an existing host bind mount.
+  [[ ${WHCTL_CONTAINER:-} == 1 ]] || chmod 700 -- "$STATE"
 }
 validate_env() {
   valid_name "$PROFILE" && valid_name "$NAMESPACE" || { usage 'Invalid Minikube profile/namespace'; return 2; }
@@ -211,6 +215,23 @@ endpoint() {
     *) return 1;; esac
 }
 
+# The management container has no route to host loopback. Use curl from
+# algod (also used by wallets) and the project's private Compose DNS.
+chain_rpc() {
+  local kind="$1" host="$2" path="$3" route algod service port
+  shift 3
+  if [[ ${WHCTL_CONTAINER:-} != 1 ]]; then
+    local_curl "$@" "http://$host$path"
+    return $?
+  fi
+  algod=$(service_for_kind algod) || return 1
+  algod="${algod%%$'\t'*}"
+  route=$(service_for_kind "$kind") || return 1
+  IFS=$'\t' read -r service port <<< "$route"
+  if [[ "$service" == "$algod" ]]; then service=127.0.0.1; fi
+  compose exec -T "$algod" curl --noproxy '*' "$@" "http://$service:$port$path" </dev/null
+}
+
 chain_preflight() {
   [[ $# -eq 1 ]] || { usage 'Usage: chain preflight NAME'; return 2; }
   prepare_chain "$1" && check_unique_project && check_identity || return 1
@@ -262,14 +283,18 @@ algokit_python() {
   if python3 -c 'import algokit.core.sandbox' >/dev/null 2>&1; then
     command -v python3; return 0
   fi
-  fail 'Cannot import AlgoKit Python templates; install AlgoKit with pipx/uv and ensure its CLI is on PATH'
+  if [[ ${WHCTL_CONTAINER:-} == 1 ]]; then
+    fail 'Cannot import AlgoKit templates in the manager. Rebuild from the checkout with docker compose build whctl, then run docker compose run --rm whctl doctor.'
+  else
+    fail 'Cannot import AlgoKit Python templates; install AlgoKit with pipx/uv and ensure its CLI is on PATH'
+  fi
 }
 
 # Creates only a NEW named AlgoKit LocalNet. Uses AlgoKit's installed template
 # functions; never copies a live ledger or resets an existing Docker project.
 chain_create_one() (
   local name="$1" no_start="$2" network="$3" py target temp project ids
-  valid_name "$name" || { usage 'Usage: create algorand NAME [--network NETWORK] [--no-start] (lowercase names)'; return 2; }
+  valid_name "$name" || { usage 'Usage: create algorand NAME [--network NETWORK] [--no-start | --wait] (lowercase names)'; return 2; }
   case "$name" in sandbox|algorand|guardian|spy|eth-devnet)
     fail "Reserved chain name: $name"; return 3;; esac
   target="$ALGOKIT_HOME/sandbox_$name"
@@ -421,7 +446,7 @@ if not ports or any(p.get("published") or p.get("host_ip")!="127.0.0.1" for p in
       fi;;
     *) fail "'$name' state is '$state'; refusing unsafe reconciliation"; return 3;;
   esac
-  info "AlgoKit '$name' startup requested. Run 'whctl wait algorand $name' to wait for RPCs."
+  info "AlgoKit '$name' startup requested."
   share_prepared_chain
 }
 chain_stop_one() {
@@ -465,6 +490,8 @@ chain_each() {
 # --- RPC access from other Docker containers ---
 select_shared_network() {
   local required="${1:-0}" details owner actual
+  # Do not redirect the manager's configured bridge to a host Minikube network.
+  if [[ ${WHCTL_CONTAINER:-} == 1 ]]; then return 0; fi
   if ! details=$(docker inspect --type container --format \
     '{{println (index .Config.Labels "name.minikube.sigs.k8s.io")}}{{range $name, $net := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
     "$PROFILE" 2>/dev/null); then
@@ -599,6 +626,13 @@ share_prepared_chain() (
     # The subshell scopes this trap to one chain. Never undo a pre-existing endpoint.
     trap rollback_connections EXIT
   else
+    if private_by_default; then
+      if [[ ${2:-} == explicit ]]; then
+        fail "No saved bridge. Use 'whctl share $CHAIN_NAME --network NETWORK'."
+        return 1
+      fi
+      return 0
+    fi
     select_shared_network && ensure_shared_network || return 1
   fi
   for kind in algod kmd indexer; do
@@ -655,7 +689,7 @@ share_chain_one() {
   local state
   state=$(chain_state) || return 1
   case "$state" in
-    running|partial) share_prepared_chain "$requested";;
+    running|partial) share_prepared_chain "$requested" explicit;;
     stopped|not-created)
       if [[ -n "$requested" ]]; then
         SHARED_NETWORK="$requested"
@@ -826,6 +860,8 @@ chain_network_status() {
   result=$(saved_chain_network 2>/dev/null) || result=invalid
   if [[ -z "$SHARED_NETWORK" ]]; then
     result="${result:+$result }(disabled)"
+  elif [[ -z "$result" ]] && private_by_default; then
+    result='(private)'
   elif [[ -z "$result" ]]; then
     if [[ -z "$fallback" ]]; then
       if select_shared_network 2>/dev/null; then fallback="$SHARED_NETWORK"; else fallback=unknown; fi
@@ -1197,7 +1233,7 @@ chain_health_one() {
   fi
   [[ "$state" == running ]] || { fail "AlgoKit $name: $state"; return 1; }
   ep=$(endpoint algod) || { fail "AlgoKit $name: algod Host endpoint not found"; return 1; }
-  if ! local_curl -fsS --connect-timeout 2 --max-time 6 "http://$ep/health" >/dev/null 2>&1; then
+  if ! chain_rpc algod "$ep" /health -fsS --connect-timeout 2 --max-time 6 >/dev/null 2>&1; then
     fail "AlgoKit $name: algod /health failed at $ep"; return 1
   fi
   if ! run_chain_goal status >/dev/null 2>&1; then
@@ -1205,13 +1241,12 @@ chain_health_one() {
   fi
   local kmd_ep indexer_ep
   kmd_ep=$(endpoint kmd) || { fail "AlgoKit $name: KMD endpoint missing"; return 1; }
-  if ! local_curl -fsS --connect-timeout 2 --max-time 6 \
-      -H 'X-KMD-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
-      "http://$kmd_ep/v1/wallets" >/dev/null 2>&1; then
+  if ! chain_rpc kmd "$kmd_ep" "/v1/wallets" -fsS --connect-timeout 2 --max-time 6 \
+      -H 'X-KMD-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' >/dev/null 2>&1; then
     fail "AlgoKit $name: KMD RPC failed at $kmd_ep"; return 1
   fi
   indexer_ep=$(endpoint indexer) || { fail "AlgoKit $name: Indexer endpoint missing"; return 1; }
-  if ! local_curl -fsS --connect-timeout 2 --max-time 6 "http://$indexer_ep/health" >/dev/null 2>&1; then
+  if ! chain_rpc indexer "$indexer_ep" /health -fsS --connect-timeout 2 --max-time 6 >/dev/null 2>&1; then
     fail "AlgoKit $name: Indexer /health failed at $indexer_ep"; return 1
   fi
   info "AlgoKit $name: healthy (algod, KMD, indexer and goal)"
@@ -1240,9 +1275,14 @@ chain_wait() {
   deadline=$((SECONDS + limit))
   info "Waiting up to ${limit}s for AlgoKit '$name' RPCs"
   while (( (remaining = deadline - SECONDS) > 0 )); do
-    if output=$(timeout --kill-after=2 "$remaining" bash "${BASH_SOURCE[0]}" chain health "$name" 2>&1); then
+    # timeout runs the probe in another process group. Compose exec can
+    # otherwise block on terminal input even with -T.
+    if output=$(timeout --kill-after=2 "$remaining" bash "${BASH_SOURCE[0]}" chain health "$name" </dev/null 2>&1); then
       say "$output"
       return 0
+    elif [[ $? == 124 ]]; then
+      warn "Health probe for '$name' exceeded the remaining wait time."
+      break
     fi
     [[ -z "$output" ]] || last_error="$output"
     remaining=$((deadline - SECONDS))
@@ -1271,9 +1311,8 @@ chain_genesis() {
     [[ -n "$name" ]] || continue
     if ! prepare_chain "$name" || ! check_identity; then bad=1; continue; fi
     ep=$(endpoint algod 2>/dev/null) || continue
-    output=$(local_curl -fsS --connect-timeout 2 --max-time 6 \
-      -H 'X-Algo-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
-      "http://$ep/versions" 2>/dev/null) || { warn "$name: /versions unavailable"; bad=1; continue; }
+    output=$(chain_rpc algod "$ep" "/versions" -fsS --connect-timeout 2 --max-time 6 \
+      -H 'X-Algo-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 2>/dev/null) || { warn "$name: /versions unavailable"; bad=1; continue; }
     hash=$(printf '%s' "$output" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("genesis_hash_b64", ""))' 2>/dev/null) || hash=''
     [[ -n "$hash" ]] || { warn "$name: genesis hash unavailable"; bad=1; continue; }
     printf '%-20s %s\n' "$name" "$hash"
@@ -1297,7 +1336,7 @@ chain_smoke() {
   prepare_chain "$1" && check_identity && need timeout || return 1
   local ep genesis route service accounts account receipt txid response
   ep=$(endpoint algod) || { fail "Algod endpoint unavailable for '$1'"; return 1; }
-  genesis=$(local_curl -fsS --max-time 5 "http://$ep/genesis") || return 1
+  genesis=$(chain_rpc algod "$ep" /genesis -fsS --max-time 5) || return 1
   python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("devmode") is not True)' <<< "$genesis" ||
     { fail 'Algorand smoke test requires a DevMode network'; return 1; }
   route=$(service_for_kind algod) || return 1
@@ -1310,9 +1349,8 @@ chain_smoke() {
     exec -T "$service" goal clerk send -f "$account" -t "$account" -a 1 -n "whctl smoke $(date +%s%N)" </dev/null) || return 1
   txid=$(sed -nE 's/^Transaction ([A-Z2-7]{52}) committed in round [0-9]+$/\1/p' <<< "$receipt")
   [[ -n "$txid" ]] || { fail "Could not read transaction ID from goal output: $receipt"; return 1; }
-  response=$(local_curl -fsS --max-time 5 \
-    -H 'X-Algo-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
-    "http://$ep/v2/transactions/pending/$txid") || return 1
+  response=$(chain_rpc algod "$ep" "/v2/transactions/pending/$txid" -fsS --max-time 5 \
+    -H 'X-Algo-API-Token: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa') || return 1
   python3 -c '
 import json, sys
 tx = json.load(sys.stdin)
@@ -1507,14 +1545,21 @@ stop_owned_tilt() {
   rm -f -- "$STATE/tilt.pid"
 }
 devnet_up() {
-  local foreground=0 pid start
+  local foreground=0 pid start arg
   local args=(--algorand --num=1)
   if [[ "${1:-}" == --foreground ]]; then foreground=1; shift; fi
   if [[ "${1:-}" == -- ]]; then
     shift
     (( $# )) || { usage 'Missing Tilt arguments after --'; return 2; }
+    for arg in "$@"; do
+      case "$arg" in
+        --namespace|--namespace=*|-namespace|-namespace=*|--)
+          usage 'Set WHCTL_NAMESPACE instead of overriding the Tilt namespace'; return 2;;
+      esac
+    done
     args=("$@")
   elif (( $# )); then usage 'Usage: devnet-up [--foreground] [-- TILT_ARGS...]'; return 2; fi
+  args+=("--namespace=$NAMESPACE")
   require_tilt_devnet || return 1
   share_wormhole_node || return 1
   pid=$(tilt_owned_pid || true)
@@ -1551,11 +1596,11 @@ devnet_stop() {
   else warn 'No whctl-owned Tilt process; external Tilt is not touched.'; fi
 }
 devnet_down() {
-  confirm_action "Tilt down can remove Kubernetes resources from profile '$PROFILE' for the checkout '$REPO'." "$@" || return $?
+  confirm_action "Tilt down can remove Kubernetes resources from profile '$PROFILE' in namespace '$NAMESPACE' for the checkout '$REPO'." "$@" || return $?
   require_tilt_devnet || return 1
   stop_owned_tilt || return 1
   if external_tilt_detected; then fail 'External Tilt is active; stop it before running devnet-down'; return 1; fi
-  ( cd -- "$REPO" && tilt down )
+  ( cd -- "$REPO" && tilt down -- "--namespace=$NAMESPACE" )
 }
 start_wormhole() {
   local guardian
@@ -1593,9 +1638,8 @@ lifecycle() {
   shift
   scope="${1-wormhole}"
   [[ "$scope" != --all ]] || scope=all
-  if [[ "$scope" == algorand && $# -eq 2 ]] && valid_name "$2"; then
-    if [[ "$action" == restart ]]; then with_chain_lock chain_restart_one "$2"
-    else chain_each "$action" "$2"; fi
+  if [[ "$scope" == algorand && $# -ge 2 ]] && valid_name "$2"; then
+    chain_dispatch "$action" "${@:2}"
     return $?
   fi
   [[ $# -le 1 && ( "$scope" == wormhole || "$scope" == algorand || "$scope" == all ) ]] ||
@@ -1716,7 +1760,8 @@ wormhole_health() {
     done
   else
     if (( required )); then fail "Minikube profile '$PROFILE' is unavailable"; return 1; fi
-    warn 'Wormhole Minikube stopped (skipped)'
+    if [[ ${WHCTL_CONTAINER:-} == 1 ]]; then warn 'Wormhole unavailable in Docker manager (skipped)'
+    else warn 'Wormhole Minikube stopped (skipped)'; fi
   fi
   return "$bad"
 }
@@ -1747,6 +1792,7 @@ network() {
   if cluster_running; then
     minikube -p "$PROFILE" ip 2>/dev/null || true
     ns get services -o wide || return 1
+  elif [[ ${WHCTL_CONTAINER:-} == 1 ]]; then warn 'Minikube unavailable in Docker manager'
   else warn 'Minikube stopped'; fi
   say '=== AlgoKit localhost endpoints ==='
   local result=0
@@ -1760,6 +1806,7 @@ wormhole_status() {
   if have minikube && output=$(minikube -p "$PROFILE" status 2>/dev/null); then
     say "$output"
     ns get statefulsets,pods,services -o wide
+  elif [[ ${WHCTL_CONTAINER:-} == 1 ]]; then warn 'Minikube unavailable in Docker manager'
   else warn 'Minikube stopped'; fi
 }
 status() {
@@ -1783,7 +1830,8 @@ dashboard() {
   say " whctl $VERSION | $(date '+%Y-%m-%d %H:%M:%S %Z')"
   say '============================================================'
   if have df; then
-    say '=== Host disk ==='
+    if [[ ${WHCTL_CONTAINER:-} == 1 ]]; then say '=== Manager disk ==='
+    else say '=== Host disk ==='; fi
     df -h / | tail -1
   fi
   say '=== Wormhole workloads ==='
@@ -1791,6 +1839,7 @@ dashboard() {
     ns get statefulsets -o custom-columns='NAME:.metadata.name,DESIRED:.spec.replicas,READY:.status.readyReplicas' || true
     say '=== Wormhole Pods ==='
     ns get pods -o wide || true
+  elif [[ ${WHCTL_CONTAINER:-} == 1 ]]; then warn 'Minikube unavailable in Docker manager'
   else warn 'Minikube stopped'; fi
   say '=== AlgoKit LocalNets ==='
   chain_list
@@ -1801,11 +1850,22 @@ dashboard() {
   warn 'Dashboard is a snapshot; use whctl health for active RPC checks.'
 }
 doctor() {
-  local cmd bad=0
+  local cmd py bad=0
+  local -a commands=(bash git docker algokit curl python3 flock)
+  if [[ ${WHCTL_CONTAINER:-} == 1 ]]; then
+    info 'Docker manager: use native whctl for Wormhole and Minikube.'
+    if py=$(algokit_python); then
+      "$py" -c 'from importlib.metadata import version; print("AlgoKit version:", version("algokit"))' || bad=1
+    else
+      bad=1
+    fi
+  else
+    commands+=(minikube kubectl tilt)
+  fi
   say "whctl $VERSION | Profile=$PROFILE | Namespace=$NAMESPACE"
   say "Wormhole repo: $REPO"
   say "AlgoKit configs: $ALGOKIT_HOME"
-  for cmd in bash git docker minikube kubectl tilt algokit curl python3 flock; do
+  for cmd in "${commands[@]}"; do
     if have "$cmd"; then printf 'OK      %-10s %s\n' "$cmd" "$(command -v "$cmd")"
     else printf 'MISSING %-10s\n' "$cmd"; case "$cmd" in docker|minikube|python3|curl) bad=1;; esac; fi
   done
@@ -1813,8 +1873,10 @@ doctor() {
     docker info >/dev/null 2>&1 && info 'Docker daemon reachable' || { warn 'Docker daemon unavailable'; bad=1; }
     docker compose version 2>/dev/null || { warn 'Docker Compose v2 missing'; bad=1; }
   fi
-  [[ -f "$REPO/Tiltfile" ]] && info 'Wormhole Tiltfile found' || warn 'Wormhole Tiltfile not found'
-  cluster_running && info 'Minikube running' || warn 'Minikube stopped'
+  if [[ ${WHCTL_CONTAINER:-} != 1 ]]; then
+    [[ -f "$REPO/Tiltfile" ]] && info 'Wormhole Tiltfile found' || warn 'Wormhole Tiltfile not found'
+    cluster_running && info 'Minikube running' || warn 'Minikube stopped'
+  fi
   [[ -d "$ALGOKIT_HOME" ]] && info 'AlgoKit config directory found' || warn 'No AlgoKit LocalNet configs found'
   df -h / 2>/dev/null | tail -1 || true
   (( bad == 0 ))
@@ -1919,6 +1981,16 @@ help() {
     "$topic" == networking || "$topic" == troubleshoot ) ]] ||
     { usage 'Usage: whctl help [quick|wormhole|algorand|networking|troubleshoot]'; return 2; }
 
+  if [[ ${WHCTL_CONTAINER:-} == 1 ]]; then
+    say 'Use whctl update from the host wrapper to refresh the manager image.'
+    say 'Docker manager supports LocalNets. Use native whctl for Wormhole and combined operations.'
+    if [[ "$topic" == quick ]]; then
+      say '  whctl create algorand dev --network rwa-dev-chain'
+      say '  whctl ports dev'
+      say '  whctl help algorand'
+      return 0
+    fi
+  fi
   if [[ "$topic" == quick || $# -eq 0 ]]; then
     cat <<'HELP'
 whctl — Local Wormhole and Algorand development
@@ -1959,8 +2031,9 @@ HELP
     cat <<'HELP'
 
 ALGORAND
-  create algorand NAME [--network NETWORK] [--no-start]  Create an independent test chain
+  create algorand NAME [--network NETWORK] [--no-start | --wait]  Create an independent test chain
   start|stop|restart algorand [NAME] Manage one or all named chains
+  start|restart algorand NAME --wait  Also wait for RPC readiness (up to 180s)
   status|health algorand [NAME]      Inspect one or all chains
   wait algorand NAME [SECONDS]      Wait for a chain to be ready
   reset algorand [NAME] [--yes]      Clear ledger data and restart
@@ -1976,9 +2049,9 @@ LOCALNET CHAIN COMMANDS
   chain partkeys NAME                 List participation keys
   chain genesis                       Compare running chains' genesis hashes
   chain logs NAME [LINES]             Show Compose logs
-  chain create NAME [--network NETWORK] [--no-start]
+  chain create NAME [--network NETWORK] [--no-start | --wait]
   chain start|stop NAME|--all
-  chain restart NAME
+  chain start|restart NAME [--wait]
   chain reset|remove|delete NAME|--all [--yes]
   chain health [NAME|--all]
   chain wait NAME [SECONDS]
@@ -2093,13 +2166,16 @@ chain_dispatch() {
         { usage "Usage: chain $sub NAME|--all [--yes]"; return 2; }
       chain_destroy_confirmed "$sub" "$@";;
     create)
-      local name="${1:-}" network='' no_start=0
-      local syntax='Usage: create algorand NAME [--network NETWORK] [--no-start]'
+      local name="${1:-}" network='' no_start=0 wait_ready=0
+      local syntax='Usage: create algorand NAME [--network NETWORK] [--no-start | --wait]'
       valid_name "$name" || { usage "$syntax"; return 2; }
       shift
       while (( $# )); do
-        if [[ "$1" == --no-start && "$no_start" == 0 ]]; then
+        if [[ "$1" == --no-start && "$no_start" == 0 && "$wait_ready" == 0 ]]; then
           no_start=1
+          shift
+        elif [[ "$1" == --wait && "$wait_ready" == 0 && "$no_start" == 0 ]]; then
+          wait_ready=1
           shift
         elif [[ "$1" == --network && -z "$network" ]] && valid_bridge "${2:-}"; then
           network="$2"
@@ -2109,18 +2185,26 @@ chain_dispatch() {
           return 2
         fi
       done
-      with_chain_lock chain_create_one "$name" "$no_start" "$network";;
+      with_chain_lock chain_create_one "$name" "$no_start" "$network" || return $?
+      # Poll outside the mutation lock so unrelated chains remain manageable.
+      if (( wait_ready )); then chain_wait "$name"; fi;;
     list)
       [[ $# -eq 0 ]] || { usage 'Usage: chain list'; return 2; }
       chain_list;;
     status) chain_status "$@";;
     preflight) chain_preflight "$@";;
-    start|stop)
-      [[ $# -eq 1 ]] || { usage "Usage: chain $sub NAME|--all"; return 2; }
-      chain_each "$sub" "$1";;
-    restart)
-      [[ $# -eq 1 ]] || { usage 'Usage: chain restart NAME'; return 2; }
-      with_chain_lock chain_restart_one "$1";;
+    start|restart)
+      if [[ "$sub" == start && $# -eq 1 && "$1" == --all ]]; then
+        chain_each start --all
+        return $?
+      fi
+      [[ $# -eq 1 || ( $# -eq 2 && "$2" == --wait ) ]] && valid_name "$1" ||
+        { usage "Usage: chain $sub NAME [--wait]"; return 2; }
+      with_chain_lock "chain_${sub}_one" "$1" || return $?
+      if (( $# == 2 )); then chain_wait "$1"; fi;;
+    stop)
+      [[ $# -eq 1 ]] || { usage 'Usage: chain stop NAME|--all'; return 2; }
+      chain_each stop "$1";;
     health)
       [[ $# -le 1 ]] || { usage 'Usage: chain health [NAME|--all]'; return 2; }
       chain_health "${1:---all}";;
@@ -2145,6 +2229,15 @@ main() {
   if (( $# == 0 )); then help quick; return $?; fi
   local cmd="${1:-help}"
   shift
+  # Reject combined operations before any LocalNet or shared Tilt state changes.
+  if [[ ${WHCTL_CONTAINER:-} == 1 ]]; then
+    case "$cmd" in
+      start|stop|restart|reset|remove|delete|smoke)
+        [[ ${1:-} == algorand ]] || { fail 'Use native whctl for Wormhole or combined operations'; return 1; };;
+      bootstrap|clean|devnet-*|install)
+        fail 'Use native whctl for this command or scripts/install.sh for the Docker wrapper'; return 1;;
+    esac
+  fi
   case "$cmd" in
     version|--version|doctor|network|pods|services|events|watch)
       [[ $# -eq 0 ]] || { usage "Usage: $cmd"; return 2; };;

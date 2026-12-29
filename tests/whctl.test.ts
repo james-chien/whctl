@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -126,7 +126,9 @@ case "$1" in
       'ps -a -q algod') printf 'ab1234567890\n';;
       'port algod 8080') printf '%s\n' "\${ENDPOINT:-127.0.0.1:32101}";;
       'port algod 7833') printf '127.0.0.1:32102\n';;
-      'port algod 8980') printf '127.0.0.1:32103\n';;
+      'port indexer 8980'|'port algod 8980') printf '127.0.0.1:32103\n';;
+      'exec -T algod curl '*'/versions') echo '{"genesis_hash_b64":"unique"}';;
+      'exec -T algod curl '*'/health'|'exec -T algod curl '*'/v1/wallets') exit 0;;
       'exec -T algod goal node status') cat >/dev/null;;
       'up -d --no-recreate')
         if [[ "$file" == - ]]; then cat > "$MOCK_LOG.compose-input"; fi;;
@@ -145,6 +147,11 @@ test('CLI rejects invalid arguments before contacting services', t => {
     ['create', 'algorand', 'alpha', '--network'], ['share', '--all', '--network', 'foo'],
     ['create', 'algorand', 'alpha', '--network', 'host'], ['share', 'alpha', '--network', '../bad'],
     ['create', 'algorand', 'alpha', '--network', 'a', '--network', 'b'],
+    ['create', 'algorand', 'alpha', '--no-start', '--wait'],
+    ['chain', 'create', 'alpha', '--wait', '--no-start'],
+    ['create', 'algorand', 'alpha', '--wait', '--wait'],
+    ['stop', 'algorand', 'alpha', '--wait'], ['start', 'algorand', '--wait'],
+    ['chain', 'start', '--all', '--wait'], ['restart', 'algorand', 'alpha', '--wait', '--wait'],
     ['delete', 'all'], ['devnet-down'], ['chain', 'reset', 'alpha'],
   ]) {
     assert.equal(f.run(args).code, 2, args.join(' '))
@@ -389,6 +396,19 @@ def get_config_json(): return "{}"
   assert.match(f.calls(), /--alias alpha-algod Team_net\.1 ab1234567890/)
   assert.equal(f.calls().match(/^docker network create /gm)?.length, 1)
   assert.doesNotMatch(f.calls(), /name.minikube/)
+  assert.doesNotMatch(f.calls(), /goal node status/)
+
+  // The mock returns one generated project per fixture.
+  const second = fixture(t)
+  dockerMock(second)
+  second.mock('algokit', 'exit 0')
+  const ready = second.run(['create', 'algorand', 'beta', '--network', 'beta-net', '--wait'], {
+    ...env, WHCTL_CONTAINER: '1',
+    GENERATED_CONFIG: JSON.stringify({ name: 'algokit_sandbox_beta',
+      services: { algod: { ports: [8080, 7833, 8980].map(target => ({ target, host_ip: '127.0.0.1' })) } } }),
+  })
+  assert.equal(ready.code, 0, ready.output)
+  assert.match(ready.output, /Shared Docker network: beta-net[\s\S]*AlgoKit beta: healthy/)
 })
 
 test('switching bridges preserves other attachments and waits for a successful connect', t => {
@@ -636,6 +656,8 @@ case "$1" in
     case "$*" in
       *'config --format json') cat "$5";;
       *'port algod 8080') printf '127.0.0.1:32101\n';;
+      *'exec -T algod curl '*'/genesis') echo '{"devmode":true}';;
+      *'exec -T algod curl '*'/v2/transactions/pending/${txid}') echo '{"confirmed-round":2}';;
       *'goal account list') printf '[online] ${address} ${address} 1000000 microAlgos\n';;
       *'goal clerk send'*) printf 'Transaction ${txid} committed in round 2\n';;
       *) exit 90;;
@@ -654,6 +676,9 @@ esac`)
   const confirmed = f.run(['chain', 'smoke', 'alpha'], { DEV_MODE: 'true' })
   assert.equal(confirmed.code, 0, confirmed.output)
   assert.match(confirmed.output, /confirmed in round 2/)
+  const manager = f.run(['smoke', 'algorand', 'alpha'], { WHCTL_CONTAINER: '1' })
+  assert.equal(manager.code, 0, manager.output)
+  assert.match(f.calls(), /exec -T algod curl .*127\.0\.0\.1:8080\/v2\/transactions\/pending/)
   assert.match(f.calls(), new RegExp(`goal clerk send -f ${address} -t ${address} -a 1`))
 })
 
@@ -1007,10 +1032,16 @@ test('devnet-up reports the missing Tiltfile and accepts a checkout override', t
   const ready = f.run(['devnet-up', '--foreground'], { WHCTL_REPO: repo })
   assert.equal(ready.code, 0, ready.output)
   assert.equal(ready.output.trim(), repo)
-  assert.match(f.calls(), /^tilt up -- --algorand --num=1$/m)
+  assert.match(f.calls(), /^tilt up -- --algorand --num=1 --namespace=test-namespace$/m)
   const custom = f.run(['devnet-up', '--foreground', '--', '--num=2'], { WHCTL_REPO: repo })
   assert.equal(custom.code, 0, custom.output)
-  assert.match(f.calls(), /^tilt up -- --num=2$/m)
+  assert.match(f.calls(), /^tilt up -- --num=2 --namespace=test-namespace$/m)
+  const env = { WHCTL_REPO: repo }
+  for (const flag of ['--namespace=other', '-namespace=other', '--namespace', '--']) {
+    assert.equal(f.run(['devnet-up', '--foreground', '--', flag], env).code, 2)
+  }
+  assert.equal(f.run(['devnet-down', '--yes'], env).code, 0)
+  assert.match(f.calls(), /^tilt down -- --namespace=test-namespace$/m)
 })
 
 test('devnet-up provisions Minikube registry discovery and preserves custom discovery', t => {
@@ -1075,4 +1106,150 @@ fi`)
   const invalid = f.run(['health'], { ETH_RESPONSE: '{"result":"garbage"}' })
   assert.equal(invalid.code, 1)
   assert.match(invalid.output, /invalid block number response/)
+})
+
+test('Docker manager checks RPCs from algod and keeps host port output', t => {
+  const f = fixture(t)
+  f.chain('alpha', {
+    name: 'test_alpha',
+    services: { algod: { ports: [{ target: 8080 }, { target: 7833 }] }, indexer: { ports: [{ target: 8980 }] } },
+  })
+  dockerMock(f)
+  f.mock('curl', 'exit 91')
+  const env = { WHCTL_CONTAINER: '1' }
+  for (const args of [['wait', 'algorand', 'alpha', '5'], ['chain', 'genesis']]) {
+    const result = f.run(args, env)
+    assert.equal(result.code, 0, result.output)
+  }
+  assert.match(f.calls(), /exec -T algod curl .*127\.0\.0\.1:8080\/versions/)
+  assert.match(f.calls(), /exec -T algod curl .*127\.0\.0\.1:7833\/v1\/wallets/)
+  assert.match(f.calls(), /exec -T algod curl .*indexer:8980\/health/)
+  assert.doesNotMatch(f.calls(), /^curl |network connect/m)
+  assert.match(f.run(['ports', 'alpha'], env).output, /127\.0\.0\.1:32101/)
+})
+
+test('Docker manager isolates unsaved chains and restores only the selected bridge after reset', t => {
+  const f = fixture(t)
+  f.chain('alpha')
+  f.chain('beta')
+  dockerMock(f)
+  const env = { WHCTL_CONTAINER: '1', WHCTL_SHARED_NETWORK: undefined }
+  assert.equal(f.run(['stop', 'all'], env).code, 1)
+  assert.equal(f.calls(), '')
+  assert.equal(f.run(['start', 'algorand', 'beta'], env).code, 0)
+  assert.doesNotMatch(f.calls(), /network connect|name.minikube/)
+  assert.equal(f.run(['share', 'alpha', '--network', 'dev-net'], env).code, 0)
+  rmSync(join(f.root, 'commands.shared.dev-net.ab1234567890'))
+  const reset = ['reset', 'algorand', 'alpha']
+  assert.equal(f.run(reset, env).code, 2)
+  assert.doesNotMatch(f.calls(), /down --volumes/)
+  const result = f.run([...reset, '--yes'], env)
+  assert.equal(result.code, 0, result.output)
+  assert.equal(f.calls().match(/--alias alpha-algod dev-net/g)?.length, 2)
+  assert.doesNotMatch(f.calls(), /-p test_beta down|--alias beta-/)
+})
+
+test('Docker installer preserves a native CLI and the wrapper handles TTY, quoting and exit status', t => {
+  const f = fixture(t)
+  const dir = join(f.root, 'checkout with spaces', 'scripts')
+  mkdirSync(dir, { recursive: true })
+  for (const name of ['install.sh', 'whctl-docker']) {
+    copyFileSync(fileURLToPath(new URL('../scripts/' + name, import.meta.url)), join(dir, name))
+  }
+  const bin = join(f.root, '.local/bin')
+  mkdirSync(bin, { recursive: true })
+  writeFileSync(join(bin, 'whctl'), 'native')
+  const installer = join(dir, 'install.sh')
+  const defaults = { WHCTL_STATE: undefined, WHCTL_ALGOKIT_HOME: undefined }
+  assert.equal(f.run([], defaults, installer).code, 0)
+  for (const name of ['state', 'algokit']) {
+    const storage = statSync(join(dir, '..', 'storage', name))
+    assert.ok(storage.isDirectory())
+    assert.equal(storage.mode & 0o777, 0o700)
+  }
+  assert.equal(readFileSync(join(bin, 'whctl'), 'utf8'), 'native')
+  f.mock('stat', 'echo 42')
+  f.mock('docker', shell`
+[[ "$PWD" == "$HOME/checkout with spaces" ]] || exit 91
+printf '<%s>' "$@"
+exit 37`)
+  const wrapper = join(bin, 'whctl-docker')
+  const piped = f.run(['wallet', 'list', 'two words', '', '*'], {}, wrapper)
+  assert.equal(piped.code, 37, piped.output)
+  assert.match(piped.output, /<-T><whctl><wallet><list><two words><><\*>/)
+  const interactive = f.run(['remove', 'algorand', 'alpha'], {}, wrapper, 'n\n')
+  assert.equal(interactive.code, 37, interactive.output)
+  assert.doesNotMatch(interactive.output, /<-T>/)
+})
+
+test('Docker wrapper refreshes stale templates only on creation or explicit update', t => {
+  const f = fixture(t)
+  const wrapper = fileURLToPath(new URL('../scripts/whctl-docker', import.meta.url))
+  f.mock('stat', 'echo 42')
+  f.mock('docker', shell`
+case "$*" in
+  'image inspect '*) echo "$BUILT";;
+  *' build '*) exit "\${BUILD_EXIT:-0}";;
+  *' run '*) echo ran;;
+  *) exit 90;;
+esac`)
+  const old = { BUILT: '2024-01-01T00:00:00Z' }
+  const args = ['create', 'algorand', 'demo']
+  assert.equal(f.run(['status'], old, wrapper).code, 0)
+  assert.equal(f.run(args, { ...old, WHCTL_AUTO_UPDATE: '0' }, wrapper).code, 0)
+  assert.doesNotMatch(f.calls(), /image inspect| build /)
+  assert.equal(f.run(args, { BUILT: new Date().toISOString() }, wrapper).code, 0)
+  assert.doesNotMatch(f.calls(), / build /)
+  const offline = f.run(args, { ...old, BUILD_EXIT: '9' }, wrapper)
+  assert.equal(offline.code, 0, offline.output)
+  assert.match(offline.output, /previous local image/)
+  assert.match(f.calls(), /build --pull --build-arg ALGOKIT_REFRESH=\d{4}-\d{2}-\d{2} whctl/)
+  assert.equal(f.run(['chain', 'create', 'demo'], { BUILD_EXIT: '9' }, wrapper).code, 1)
+  assert.equal(f.run(['update'], { BUILD_EXIT: '9' }, wrapper).code, 9)
+  assert.match(f.calls(), /build --pull --no-cache whctl/)
+})
+
+test('Docker doctor detects unavailable templates even when the CLI is installed', t => {
+  const f = fixture(t)
+  dockerMock(f)
+  f.mock('algokit', 'exit 0')
+  f.mock('python3', shell`
+case "$*" in
+  *'import algokit.core.sandbox'*) exit 1;;
+  *) exit 0;;
+esac`)
+  const result = f.run(['doctor'], { WHCTL_CONTAINER: '1' })
+  assert.equal(result.code, 1, result.output)
+  assert.match(result.output, /Cannot import AlgoKit templates.*docker compose build whctl/)
+  assert.match(f.calls(), /python3 -c import algokit.core.sandbox/)
+})
+
+test('named start and restart optionally wait outside the lock and detach probe stdin', t => {
+  const f = fixture(t)
+  f.chain('alpha', {
+    name: 'test_alpha',
+    services: { algod: { ports: [8080, 7833, 8980].map(target => ({ target })) } },
+  })
+  dockerMock(f)
+  f.mock('curl', 'flock -n "$WHCTL_STATE/chain-operations.lock" true')
+  const plain = f.run(['start', 'algorand', 'alpha'])
+  assert.equal(plain.code, 0, plain.output)
+  assert.doesNotMatch(plain.output, /Waiting|whctl wait/)
+  assert.doesNotMatch(f.calls(), /goal node status/)
+  for (const args of [['start', 'algorand'], ['restart', 'algorand'], ['chain', 'start'], ['chain', 'restart']]) {
+    const result = f.run([...args, 'alpha', '--wait'])
+    assert.equal(result.code, 0, result.output)
+    assert.match(result.output, /Waiting up to 180s[\s\S]*AlgoKit alpha: healthy/)
+  }
+  // The mock Compose exec reads stdin. Under a terminal it must see EOF.
+  const tty = f.run(['wait', 'algorand', 'alpha', '4'], {}, script, '')
+  assert.equal(tty.code, 0, tty.output)
+  const failed = f.run(['restart', 'algorand', 'alpha', '--wait'], { RUNNING: '' })
+  assert.equal(failed.code, 3, failed.output)
+  assert.doesNotMatch(failed.output, /Waiting/)
+  f.mock('timeout', 'exit 124')
+  const timed = f.run(['restart', 'algorand', 'alpha', '--wait'])
+  assert.equal(timed.code, 124, timed.output)
+  assert.match(timed.output, /Health probe.*exceeded/)
+  assert.doesNotMatch(f.calls(), /down --volumes/)
 })

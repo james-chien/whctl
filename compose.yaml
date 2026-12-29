@@ -1,0 +1,32 @@
+name: whctl-cli
+services:
+  whctl:
+    build:
+      context: .
+      args:
+        ALGOKIT_VERSION: "${ALGOKIT_VERSION:-}"
+    image: whctl-cli:local
+    network_mode: none
+    user: "${WHCTL_UID:-1000}:${WHCTL_GID:-1000}"
+    group_add:
+      - "${WHCTL_SOCKET_GID:-0}"
+    environment:
+      WHCTL_STATE: &state "${WHCTL_STATE:-${PWD:?Run Compose from the whctl checkout}/storage/state}"
+      WHCTL_ALGOKIT_HOME: &configs "${WHCTL_ALGOKIT_HOME:-${ALGOKIT_LOCALNET_CONFIG_DIR:-${PWD:?Run Compose from the whctl checkout}/storage/algokit}}"
+      WHCTL_REPO: "${WHCTL_REPO:-${HOME}/wormhole}"
+      WHCTL_PROFILE:
+      WHCTL_NAMESPACE:
+      WHCTL_SHARED_NETWORK:
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind: {create_host_path: false}
+      - type: bind
+        source: *state
+        target: *state
+        bind: {create_host_path: false}
+      - type: bind
+        source: *configs
+        target: *configs
+        bind: {create_host_path: false}

@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+script=$0
+if [ -L "$script" ]; then script=$(readlink "$script"); fi
+CDPATH='' cd -P "$(dirname "$script")/.."
+export PWD
+# Only creation uses AlgoKit templates. Keep inspection and existing chains
+# independent of registries, and reserve stdout for the requested command.
+if [ "${1:-}" = update ]; then
+    if [ "$#" -ne 1 ]; then echo 'Usage: whctl update' >&2; exit 2; fi
+    exec docker compose -f compose.yaml -p whctl-cli build --pull --no-cache whctl
+fi
+case "${1:-} ${2:-}" in
+    'create algorand'|'chain create')
+        if [ "${WHCTL_AUTO_UPDATE:-1}" != 0 ] && [ "$#" -ge 3 ]; then
+            today=$(date -u +%F)
+            built=$(docker image inspect --format '{{.Created}}' whctl-cli:local 2>/dev/null || :)
+            if [ "${built%%T*}" != "$today" ]; then
+                if ! docker compose -f compose.yaml -p whctl-cli build --pull \
+                    --build-arg "ALGOKIT_REFRESH=$today" whctl </dev/null >&2; then
+                    [ -n "$built" ] || exit 1
+                    echo 'whctl update failed. Using the previous local image.' >&2
+                fi
+            fi
+        fi;;
+esac
+
+WHCTL_UID=$(id -u)
+WHCTL_GID=$(id -g)
+# Docker Desktop presents the socket inside its Linux VM as root-owned.
+WHCTL_SOCKET_GID=0
+if [ "$(uname -s)" = Linux ]; then
+    WHCTL_SOCKET_GID=$(stat -Lc %g /var/run/docker.sock)
+fi
+export WHCTL_UID WHCTL_GID WHCTL_SOCKET_GID
+set -- whctl "$@"
+if ! [ -t 0 ] || ! [ -t 1 ]; then set -- -T "$@"; fi
+exec docker compose -f compose.yaml -p whctl-cli run --rm --no-deps "$@"

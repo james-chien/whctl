@@ -4,7 +4,17 @@ The version printed by the CLI is currently `1.1.0`. The entries below summarize
 
 ## Unreleased
 
+### Fixed
+
+- Readiness probes now run with closed input to avoid blocking on terminal reads during Compose execution.
+
+- Keep the Docker build's root-owned AlgoKit log out of the runtime home so non-root users can create LocalNets. Docker `doctor` now checks template imports using the same interpreter discovery as `create`.
+
 ### Added
+
+- Named Algorand `create`, `start` and `restart` commands accept `--wait` to check RPC readiness for up to 180 seconds. The standalone `wait` command still accepts a custom timeout.
+
+- Run LocalNet commands on ARM64 and AMD64 with Docker Compose and the optional host wrapper. The manager reuses host paths, checks RPCs from algod and only adds shared bridges when configured. Wormhole remains available through native Linux whctl.
 
 - `status algorand` shows each LocalNet's configured Docker bridge, including the saved choice for a stopped chain.
 - `whctl help networking` groups `network`, `ports`, and `share` in a dedicated section of `whctl help`.
@@ -21,6 +31,11 @@ The version printed by the CLI is currently `1.1.0`. The entries below summarize
 - A TypeScript CLI regression suite, contributor guidance, and GitHub Actions checks.
 
 ### Improved
+
+- Docker defaults to `storage/state` and `storage/algokit` in the checkout. Set `WHCTL_STATE` and `WHCTL_ALGOKIT_HOME` to reuse existing paths. Native defaults are unchanged.
+
+- The Docker wrapper refreshes AlgoKit and current Docker CLI and Python slim bases on the first LocalNet creation with an older image each UTC day. Use `whctl update` to force a rebuild or export `WHCTL_AUTO_UPDATE=0` to skip automatic builds.
+- Native Tilt startup and teardown now pass `WHCTL_NAMESPACE` to the upstream Wormhole Tiltfile and reject conflicting namespace overrides.
 
 - Wallet account lists, balances, faucet listings, funding, and transfers accept `--human` to display ALGO amounts and fees in decimal ALGO.
 

@@ -21,3 +21,19 @@ jobs:
           package-manager-cache: false
       - run: bash -n whctl.sh
       - run: node --test tests/whctl.test.ts
+
+  docker:
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker compose config --quiet
+      - run: docker compose build
+      - name: Check AlgoKit import as an unprivileged Docker Desktop user
+        run: docker run --rm --network none --user 501:20 --entrypoint /opt/algokit/bin/python whctl-cli:local -c 'import algokit.core.sandbox'
+      - run: ./scripts/install.sh && ./scripts/whctl-docker doctor
